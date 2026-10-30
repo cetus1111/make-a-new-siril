@@ -1,0 +1,338 @@
+"""Master frame creation and light-frame calibration.
+
+Frames are combined strip by strip straight from disk, so memory use is bounded by
+`max_strip_bytes` instead of by the number of frames.
+
+Calibrated = (light - dark) / flat. Use an exposure-matched master dark (it contains the bias);
+the master flat is made from flats with the bias (or dark-flat) removed and normalized to mean 1.
+Calibration is pixel-wise, so Bayer data can be calibrated before debayering.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+from numba import njit, prange
+
+from astrokit.io import read_fits, write_fits
+
+METHODS = ("mean", "median", "sigma", "winsorized")
+FLAT_FLOOR = 0.05
+_SCALE_KEYS = ("BZERO", "BSCALE", "BLANK")
+
+
+def _strip_scaling(header: fits.Header) -> None:
+    for key in _SCALE_KEYS:
+        header.remove(key, ignore_missing=True)
+
+
+class _FrameReader:
+    """Row-range access to one FITS image. Plain images are memory-mapped; compressed ones are loaded."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._hdul = None
+        self._raw = None
+        self.bscale, self.bzero = 1.0, 0.0
+        hdul = fits.open(path, memmap=True, do_not_scale_image_data=True)
+        for hdu in hdul:
+            if isinstance(hdu, fits.CompImageHDU):
+                break
+            if isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU)) and hdu.header.get("NAXIS", 0) >= 2:
+                self._hdul, self._raw, self.header = hdul, hdu.data, hdu.header.copy()
+                self.bscale = float(hdu.header.get("BSCALE", 1.0))
+                self.bzero = float(hdu.header.get("BZERO", 0.0))
+                break
+        if self._raw is None:
+            hdul.close()
+            img = read_fits(path)
+            self._raw, self.header = img.data, img.header
+        self.shape = tuple(self._raw.shape)
+
+    def rows(self, y0: int, y1: int) -> np.ndarray:
+        out = self._raw[..., y0:y1, :].astype(np.float32)
+        if self.bscale != 1.0:
+            out *= self.bscale
+        if self.bzero != 0.0:
+            out += self.bzero
+        return out
+
+    def level(self) -> float:
+        """Mean of every 8th row (cheap estimate of the frame's brightness)."""
+        return float(np.mean(self._raw[..., ::8, :], dtype=np.float64)) * self.bscale + self.bzero
+
+    def close(self) -> None:
+        self._raw = None
+        if self._hdul is not None:
+            self._hdul.close()
+            self._hdul = None
+
+
+@njit(cache=True)
+def _sort_median(a, m):
+    """Sort a[:m] in place and return its median (insertion sort is fastest for the few frames used here)."""
+    if m <= 32:
+        for i in range(1, m):
+            v = a[i]
+            j = i - 1
+            while j >= 0 and a[j] > v:
+                a[j + 1] = a[j]
+                j -= 1
+            a[j + 1] = v
+    else:
+        a[:m].sort()
+    mid = m // 2
+    return a[mid] if m % 2 == 1 else 0.5 * (a[mid - 1] + a[mid])
+
+
+@njit(cache=True)
+def _spread(vals, keep, n, count, center, winsorized):
+    """Standard deviation (ddof=1) of the kept values; winsorized: robust version (Huber, 1.5 sigma, x1.134)."""
+    mean = 0.0
+    for i in range(n):
+        if keep[i]:
+            mean += vals[i]
+    mean /= count
+    var = 0.0
+    for i in range(n):
+        if keep[i]:
+            d = vals[i] - mean
+            var += d * d
+    sigma = math.sqrt(var / (count - 1))
+    if not winsorized:
+        return sigma
+    for _ in range(50):
+        lo = center - 1.5 * sigma
+        hi = center + 1.5 * sigma
+        wmean = 0.0
+        for i in range(n):
+            if keep[i]:
+                wmean += min(max(vals[i], lo), hi)
+        wmean /= count
+        wvar = 0.0
+        for i in range(n):
+            if keep[i]:
+                d = min(max(vals[i], lo), hi) - wmean
+                wvar += d * d
+        new_sigma = 1.134 * math.sqrt(wvar / (count - 1))
+        done = abs(new_sigma - sigma) <= 0.0005 * sigma
+        sigma = new_sigma
+        if done:
+            break
+    return sigma
+
+
+@njit(parallel=True, cache=True)
+def _clip_mean(stack, low, high, iterations, winsorized):
+    """Per pixel: iteratively reject values beyond low/high * sigma from the median, then average the rest."""
+    n, h, w = stack.shape
+    out = np.empty((h, w), np.float32)
+    for y in prange(h):
+        vals = np.empty(n, np.float64)
+        keep = np.empty(n, np.bool_)
+        tmp = np.empty(n, np.float64)
+        for x in range(w):
+            for i in range(n):
+                vals[i] = stack[i, y, x]
+                keep[i] = True
+            count = n
+            center = 0.0
+            for _ in range(iterations):
+                if count < 3:
+                    break
+                m = 0
+                for i in range(n):
+                    if keep[i]:
+                        tmp[m] = vals[i]
+                        m += 1
+                center = _sort_median(tmp, m)
+                sigma = _spread(vals, keep, n, count, center, winsorized)
+                lo = center - low * sigma
+                hi = center + high * sigma
+                changed = False
+                for i in range(n):
+                    if keep[i] and (vals[i] < lo or vals[i] > hi):
+                        keep[i] = False
+                        count -= 1
+                        changed = True
+                if not changed:
+                    break
+            if count == 0:
+                out[y, x] = center
+                continue
+            total = 0.0
+            for i in range(n):
+                if keep[i]:
+                    total += vals[i]
+            out[y, x] = total / count
+    return out
+
+
+def _outlier_frames(levels: np.ndarray, kappa: float = 5.0, floor: float = 0.02) -> np.ndarray:
+    """Flag frames whose brightness is far from the rest (e.g. an overexposed flat)."""
+    if len(levels) < 3:
+        return np.zeros(len(levels), bool)
+    med = np.median(levels)
+    scale = max(1.4826 * np.median(np.abs(levels - med)), floor * abs(med))
+    return np.abs(levels - med) > kappa * scale
+
+
+@dataclass
+class MasterFrame:
+    data: np.ndarray
+    header: fits.Header
+    used: list[Path]
+    rejected: list[Path]
+
+
+def combine_frames(
+    paths: Sequence[str | Path],
+    *,
+    method: str = "winsorized",
+    sigma_low: float = 3.0,
+    sigma_high: float = 3.0,
+    iterations: int = 10,
+    subtract: np.ndarray | None = None,
+    normalize: bool = False,
+    reject_outlier_frames: bool = True,
+    max_strip_bytes: int = 256_000_000,
+) -> MasterFrame:
+    """Combine same-sized FITS frames into one float32 image.
+
+    method: 'mean', 'median', 'sigma' or 'winsorized'. Both clipping methods iteratively reject values
+    beyond sigma_low/sigma_high from the median. 'sigma' uses the plain standard deviation, which cannot
+    flag a single large outlier among fewer than ~11 frames; 'winsorized' estimates sigma robustly and can.
+    subtract: image removed from every frame first (e.g. master bias for flats).
+    normalize: scale every frame to the same brightness after `subtract` (for flats).
+    reject_outlier_frames: drop frames whose overall brightness is far from the others.
+    """
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {METHODS}")
+    if sigma_low < 1 or sigma_high < 1:
+        raise ValueError("sigma_low and sigma_high must be >= 1")
+    paths = [Path(p) for p in paths]
+    if not paths:
+        raise ValueError("no frames given")
+
+    readers = [_FrameReader(p) for p in paths]
+    try:
+        shape = readers[0].shape
+        for r in readers:
+            if r.shape != shape:
+                raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
+        if subtract is not None and subtract.shape != shape:
+            raise ValueError(f"subtract image has shape {subtract.shape}, expected {shape}")
+
+        levels = np.array([r.level() for r in readers])
+        keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
+        used = [r for r, k in zip(readers, keep) if k]
+        n = len(used)
+
+        factors = np.ones(n)
+        if normalize:
+            net = levels[keep] - (float(np.mean(subtract, dtype=np.float64)) if subtract is not None else 0.0)
+            factors = float(np.median(net)) / net
+
+        h, w = shape[-2:]
+        lead = int(np.prod(shape[:-2], dtype=np.int64))
+        rows_per_strip = max(1, min(h, max_strip_bytes // (n * lead * w * 4)))
+        out = np.empty(shape, np.float32)
+        for y0 in range(0, h, rows_per_strip):
+            y1 = min(h, y0 + rows_per_strip)
+            sub = None if subtract is None else subtract[..., y0:y1, :].reshape(-1, w)
+            stack = np.empty((n, lead * (y1 - y0), w), np.float32)
+            for i, r in enumerate(used):
+                part = r.rows(y0, y1).reshape(-1, w)
+                if sub is not None:
+                    part -= sub
+                if factors[i] != 1.0:
+                    part *= factors[i]
+                stack[i] = part
+            if method == "mean":
+                res = stack.mean(axis=0, dtype=np.float32)
+            elif method == "median":
+                res = np.median(stack, axis=0)
+            else:
+                res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), method == "winsorized")
+            out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
+
+        header = used[0].header.copy()
+        _strip_scaling(header)
+        header["NCOMBINE"] = (n, "number of frames combined")
+        header["HISTORY"] = f"astrokit combine method={method}"
+        return MasterFrame(out, header, [r.path for r in used], [r.path for r, k in zip(readers, keep) if not k])
+    finally:
+        for r in readers:
+            r.close()
+
+
+def make_master_bias(paths: Sequence[str | Path], **kwargs) -> MasterFrame:
+    return combine_frames(paths, **kwargs)
+
+
+def make_master_dark(paths: Sequence[str | Path], **kwargs) -> MasterFrame:
+    return combine_frames(paths, **kwargs)
+
+
+def make_master_flat(paths: Sequence[str | Path], *, bias: np.ndarray | None = None, **kwargs) -> MasterFrame:
+    """Master flat normalized to mean 1; pixels below FLAT_FLOOR are set to 1 (left uncorrected)."""
+    result = combine_frames(paths, subtract=bias, normalize=True, **kwargs)
+    mean = float(result.data.mean(dtype=np.float64))
+    if mean <= 0:
+        raise ValueError("master flat has a non-positive mean; was the bias/dark-flat subtracted correctly?")
+    result.data /= mean
+    result.data[result.data < FLAT_FLOOR] = 1.0
+    return result
+
+
+def calibrate_frame(
+    data: np.ndarray,
+    *,
+    dark: np.ndarray | None = None,
+    bias: np.ndarray | None = None,
+    flat: np.ndarray | None = None,
+) -> np.ndarray:
+    """(data - dark) / flat as float32. `bias` is used only when no `dark` is given."""
+    out = data.astype(np.float32)
+    for name, ref in (("dark", dark), ("bias", None if dark is not None else bias), ("flat", flat)):
+        if ref is not None and ref.shape != out.shape:
+            raise ValueError(f"{name} has shape {ref.shape}, frame has {out.shape}")
+    if dark is not None:
+        out -= dark
+    elif bias is not None:
+        out -= bias
+    if flat is not None:
+        out /= flat
+    return out
+
+
+def calibrate_files(
+    paths: Sequence[str | Path],
+    out_dir: str | Path,
+    *,
+    dark: np.ndarray | None = None,
+    bias: np.ndarray | None = None,
+    flat: np.ndarray | None = None,
+    prefix: str = "cal_",
+    progress: Callable[[int, int], None] | None = None,
+) -> list[Path]:
+    """Calibrate light frames one at a time and write float32 FITS files to `out_dir`."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for i, p in enumerate(map(Path, paths)):
+        img = read_fits(p)
+        header = img.header.copy()
+        _strip_scaling(header)
+        header["HISTORY"] = "astrokit calibrated: (light - dark) / flat"
+        dest = out_dir / f"{prefix}{p.stem}.fits"
+        write_fits(dest, calibrate_frame(img.data, dark=dark, bias=bias, flat=flat), header)
+        written.append(dest)
+        if progress:
+            progress(i + 1, len(paths))
+    return written
