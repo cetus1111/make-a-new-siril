@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>마피아 게임 - 역할 배정</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  :root {
+    --bg: #0f1220;
+    --card: #1a1f36;
+    --card2: #232a4d;
+    --line: #2e365e;
+    --text: #eef1ff;
+    --muted: #9aa3c7;
+    --accent: #6c7bff;
+    --danger: #ff5d6c;
+    --ok: #34d399;
+    --warn: #fbbf24;
+  }
+  html, body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    min-height: 100%;
+  }
+  body { padding: 20px 16px 60px; }
+  .wrap { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 26px; text-align: center; margin-bottom: 4px; letter-spacing: -0.5px; }
+  .sub { text-align: center; color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+  .card h2 { font-size: 16px; margin-bottom: 14px; display: flex; align-items: center; gap: 8px; }
+  label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 8px; }
+  .stepper {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--card2); border-radius: 12px; padding: 6px; margin-bottom: 14px;
+  }
+  .stepper .name { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+  .stepper .name .dot { width: 12px; height: 12px; border-radius: 50%; }
+  .stepper .ctrl { display: flex; align-items: center; gap: 10px; }
+  .stepper button {
+    width: 38px; height: 38px; border-radius: 10px; border: none;
+    background: var(--line); color: var(--text); font-size: 22px; font-weight: 600;
+    cursor: pointer; transition: transform .05s, background .15s;
+  }
+  .stepper button:active { transform: scale(0.9); }
+  .stepper .val { width: 40px; text-align: center; font-size: 20px; font-weight: 700; }
+  .role-mafia { color: var(--danger); }
+  .role-police { color: var(--accent); }
+  .role-doctor { color: var(--ok); }
+  .role-citizen { color: var(--warn); }
+  .bg-mafia { background: var(--danger); }
+  .bg-police { background: var(--accent); }
+  .bg-doctor { background: var(--ok); }
+  .bg-citizen { background: var(--warn); }
+  .summary {
+    display: flex; justify-content: space-around; text-align: center;
+    background: var(--card2); border-radius: 12px; padding: 14px; margin-top: 4px;
+  }
+  .summary div .n { font-size: 22px; font-weight: 800; }
+  .summary div .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .warnbox {
+    background: rgba(255,93,108,.12); border: 1px solid var(--danger);
+    color: #ffb3ba; font-size: 13px; border-radius: 10px; padding: 10px 12px; margin-top: 12px;
+  }
+  .names textarea {
+    width: 100%; min-height: 90px; resize: vertical;
+    background: var(--card2); border: 1px solid var(--line); border-radius: 12px;
+    color: var(--text); padding: 12px; font-size: 15px; font-family: inherit; line-height: 1.7;
+  }
+  .btn {
+    width: 100%; border: none; border-radius: 14px; padding: 16px;
+    font-size: 17px; font-weight: 700; cursor: pointer; transition: opacity .15s, transform .05s;
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:disabled { opacity: .4; cursor: not-allowed; }
+  .btn-ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  .row { display: flex; gap: 10px; }
+  .row .btn { flex: 1; }
+  /* reveal screen */
+  #reveal { display: none; text-align: center; }
+  .reveal-progress { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+  .reveal-name { font-size: 30px; font-weight: 800; margin-bottom: 6px; }
+  .reveal-hint { color: var(--muted); font-size: 14px; margin-bottom: 28px; }
+  .card-flip {
+    background: var(--card); border: 1px solid var(--line); border-radius: 20px;
+    padding: 40px 20px; margin-bottom: 24px; min-height: 260px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  }
+  .role-emoji { font-size: 72px; }
+  .role-title { font-size: 34px; font-weight: 900; letter-spacing: -1px; }
+  .role-desc { color: var(--muted); font-size: 15px; line-height: 1.5; max-width: 320px; }
+  .tap-hint { font-size: 60px; margin-bottom: 8px; }
+  .hidden { display: none !important; }
+  .done-emoji { font-size: 72px; margin-bottom: 14px; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- ===== SETUP ===== -->
+  <div id="setup">
+    <h1>🎭 마피아 게임</h1>
+    <p class="sub">인원과 역할 수를 정하면 자동으로 배정해 드려요</p>
+
+    <div class="card">
+      <h2>👥 참여 인원</h2>
+      <div class="stepper">
+        <div class="name">전체 인원</div>
+        <div class="ctrl">
+          <button onclick="adjust('players',-1)">−</button>
+          <div class="val" id="v-players">8</div>
+          <button onclick="adjust('players',1)">+</button>
+        </div>
+      </div>
+      <div class="names">
+        <label>이름 (선택 · 한 줄에 한 명씩, 비우면 "1번, 2번..."으로 표시)</label>
+        <textarea id="names" placeholder="철수&#10;영희&#10;민수"></textarea>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>🎯 역할 수 설정</h2>
+
+      <div class="stepper">
+        <div class="name"><span class="dot bg-mafia"></span>마피아</div>
+        <div class="ctrl">
+          <button onclick="adjust('mafia',-1)">−</button>
+          <div class="val role-mafia" id="v-mafia">2</div>
+          <button onclick="adjust('mafia',1)">+</button>
+        </div>
+      </div>
+
+      <div class="stepper">
+        <div class="name"><span class="dot bg-police"></span>경찰</div>
+        <div class="ctrl">
+          <button onclick="adjust('police',-1)">−</button>
+          <div class="val role-police" id="v-police">1</div>
+          <button onclick="adjust('police',1)">+</button>
+        </div>
+      </div>
+
+      <div class="stepper">
+        <div class="name"><span class="dot bg-doctor"></span>의사</div>
+        <div class="ctrl">
+          <button onclick="adjust('doctor',-1)">−</button>
+          <div class="val role-doctor" id="v-doctor">1</div>
+          <button onclick="adjust('doctor',1)">+</button>
+        </div>
+      </div>
+
+      <div class="summary">
+        <div><div class="n role-mafia" id="s-mafia">2</div><div class="l">마피아</div></div>
+        <div><div class="n role-police" id="s-police">1</div><div class="l">경찰</div></div>
+        <div><div class="n role-doctor" id="s-doctor">1</div><div class="l">의사</div></div>
+        <div><div class="n role-citizen" id="s-citizen">4</div><div class="l">시민</div></div>
+      </div>
+
+      <div class="warnbox hidden" id="warn"></div>
+    </div>
+
+    <button class="btn btn-primary" id="startBtn" onclick="start()">역할 배정 시작 🎲</button>
+    <footer>인터넷 없이도 동작 · 파일 하나로 실행</footer>
+  </div>
+
+  <!-- ===== REVEAL ===== -->
+  <div id="reveal">
+    <div class="reveal-progress" id="progress"></div>
+
+    <!-- pass phase -->
+    <div id="passPhase">
+      <div class="reveal-name" id="passName"></div>
+      <div class="reveal-hint">님, 폰을 넘겨받으셨나요?<br>다른 사람이 화면을 보지 못하게 하세요.</div>
+      <div class="card-flip">
+        <div class="tap-hint">👆</div>
+        <div class="role-desc">아래 버튼을 눌러<br>내 역할을 확인하세요</div>
+      </div>
+      <button class="btn btn-primary" onclick="showRole()" id="showBtn">내 역할 확인하기</button>
+    </div>
+
+    <!-- role phase -->
+    <div id="rolePhase" class="hidden">
+      <div class="reveal-name" id="roleName"></div>
+      <div class="reveal-hint">확인 후 버튼을 눌러 다음 사람에게 넘기세요</div>
+      <div class="card-flip">
+        <div class="role-emoji" id="roleEmoji"></div>
+        <div class="role-title" id="roleTitle"></div>
+        <div class="role-desc" id="roleDesc"></div>
+      </div>
+      <button class="btn btn-primary" onclick="nextPlayer()" id="nextBtn"></button>
+    </div>
+
+    <!-- done phase -->
+    <div id="donePhase" class="hidden">
+      <div class="card-flip">
+        <div class="done-emoji">✅</div>
+        <div class="role-title" style="font-size:26px">배정 완료!</div>
+        <div class="role-desc">모두 역할을 확인했어요.<br>이제 게임을 시작하세요. 밤이 찾아옵니다... 🌙</div>
+      </div>
+      <div class="row">
+        <button class="btn btn-ghost" onclick="reshuffle()">같은 설정으로<br>다시 섞기</button>
+        <button class="btn btn-primary" onclick="backToSetup()">설정<br>바꾸기</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const ROLES = {
+  mafia:   { title: "마피아", emoji: "🔪", cls: "role-mafia",
+             desc: "밤에 동료 마피아와 함께 시민 한 명을 제거하세요. 낮에는 정체를 숨기세요." },
+  police:  { title: "경찰",   emoji: "🔎", cls: "role-police",
+             desc: "밤마다 한 명을 지목해 마피아인지 확인할 수 있어요." },
+  doctor:  { title: "의사",   emoji: "💉", cls: "role-doctor",
+             desc: "밤마다 한 명을 지목해 마피아의 공격으로부터 살릴 수 있어요." },
+  citizen: { title: "시민",   emoji: "🧑‍🌾", cls: "role-citizen",
+             desc: "특수 능력은 없지만, 토론과 투표로 마피아를 찾아내세요." }
+};
+
+const state = { players: 8, mafia: 2, police: 1, doctor: 1 };
+const LIMITS = { players: [1, 20], mafia: [0, 20], police: [0, 20], doctor: [0, 20] };
+
+let assignments = [];   // [{name, role}]
+let idx = 0;
+
+function adjust(key, delta) {
+  const [min, max] = LIMITS[key];
+  state[key] = Math.max(min, Math.min(max, state[key] + delta));
+  render();
+}
+
+function getNames() {
+  const raw = document.getElementById('names').value
+    .split('\n').map(s => s.trim()).filter(Boolean);
+  const list = [];
+  for (let i = 0; i < state.players; i++) {
+    list.push(raw[i] || `${i + 1}번`);
+  }
+  return list;
+}
+
+function specialTotal() { return state.mafia + state.police + state.doctor; }
+
+function render() {
+  for (const k of ['players','mafia','police','doctor']) {
+    document.getElementById('v-' + k).textContent = state[k];
+  }
+  const citizens = state.players - specialTotal();
+  document.getElementById('s-mafia').textContent = state.mafia;
+  document.getElementById('s-police').textContent = state.police;
+  document.getElementById('s-doctor').textContent = state.doctor;
+  document.getElementById('s-citizen').textContent = Math.max(0, citizens);
+
+  const warn = document.getElementById('warn');
+  const btn = document.getElementById('startBtn');
+  let msg = '';
+  if (specialTotal() > state.players) {
+    msg = `특수 역할 합계(${specialTotal()}명)가 전체 인원(${state.players}명)보다 많아요.`;
+  } else if (state.mafia === 0) {
+    msg = '마피아가 최소 1명은 있어야 게임이 성립해요.';
+  } else if (state.mafia >= state.players - state.mafia) {
+    msg = '마피아 수가 시민 진영과 같거나 많아요. 게임 밸런스를 확인하세요.';
+  }
+  if (msg) {
+    warn.textContent = '⚠️ ' + msg;
+    warn.classList.remove('hidden');
+  } else {
+    warn.classList.add('hidden');
+  }
+  // block only on impossible setups
+  btn.disabled = specialTotal() > state.players || state.mafia === 0;
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function buildAssignments() {
+  const names = getNames();
+  const roleList = [];
+  for (let i = 0; i < state.mafia; i++)  roleList.push('mafia');
+  for (let i = 0; i < state.police; i++) roleList.push('police');
+  for (let i = 0; i < state.doctor; i++) roleList.push('doctor');
+  while (roleList.length < state.players) roleList.push('citizen');
+  shuffle(roleList);
+  assignments = names.map((name, i) => ({ name, role: roleList[i] }));
+}
+
+function start() {
+  buildAssignments();
+  idx = 0;
+  document.getElementById('setup').style.display = 'none';
+  document.getElementById('reveal').style.display = 'block';
+  window.scrollTo(0, 0);
+  showPass();
+}
+
+function reshuffle() {
+  buildAssignments();
+  idx = 0;
+  showPass();
+}
+
+function showPass() {
+  document.getElementById('donePhase').classList.add('hidden');
+  document.getElementById('rolePhase').classList.add('hidden');
+  document.getElementById('passPhase').classList.remove('hidden');
+  const cur = assignments[idx];
+  document.getElementById('progress').textContent = `${idx + 1} / ${assignments.length}`;
+  document.getElementById('passName').textContent = cur.name;
+}
+
+function showRole() {
+  const cur = assignments[idx];
+  const r = ROLES[cur.role];
+  document.getElementById('roleName').textContent = cur.name;
+  const emoji = document.getElementById('roleEmoji');
+  const title = document.getElementById('roleTitle');
+  emoji.textContent = r.emoji;
+  title.textContent = r.title;
+  title.className = 'role-title ' + r.cls;
+  document.getElementById('roleDesc').textContent = r.desc;
+
+  const last = idx === assignments.length - 1;
+  document.getElementById('nextBtn').textContent = last ? '완료하기 ✅' : '다음 사람에게 넘기기 →';
+
+  document.getElementById('passPhase').classList.add('hidden');
+  document.getElementById('rolePhase').classList.remove('hidden');
+}
+
+function nextPlayer() {
+  idx++;
+  if (idx >= assignments.length) {
+    document.getElementById('progress').textContent = '';
+    document.getElementById('rolePhase').classList.add('hidden');
+    document.getElementById('passPhase').classList.add('hidden');
+    document.getElementById('donePhase').classList.remove('hidden');
+  } else {
+    showPass();
+  }
+  window.scrollTo(0, 0);
+}
+
+function backToSetup() {
+  document.getElementById('reveal').style.display = 'none';
+  document.getElementById('setup').style.display = 'block';
+  window.scrollTo(0, 0);
+}
+
+render();
+</script>
+</body>
+</html>

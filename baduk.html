@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>바둑</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #1a1a2e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Nanum Gothic', sans-serif;
+    color: #eee;
+  }
+  h1 { font-size: 2rem; margin-bottom: 16px; letter-spacing: 4px; }
+  #info-bar {
+    display: flex;
+    gap: 32px;
+    align-items: center;
+    margin-bottom: 16px;
+    font-size: 1.1rem;
+  }
+  .stone-indicator {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dot {
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    border: 2px solid #888;
+  }
+  .dot.black { background: #111; border-color: #555; }
+  .dot.white { background: #f5f5f5; border-color: #aaa; }
+  .active-indicator {
+    font-weight: bold;
+    color: #f0c040;
+  }
+  #score-bar {
+    display: flex;
+    gap: 40px;
+    margin-bottom: 12px;
+    font-size: 1rem;
+  }
+  .score-box {
+    text-align: center;
+    background: rgba(255,255,255,0.07);
+    border-radius: 10px;
+    padding: 8px 20px;
+  }
+  .score-box .label { font-size: 0.8rem; color: #aaa; }
+  .score-box .val { font-size: 1.4rem; font-weight: bold; }
+  #board-wrap {
+    position: relative;
+    background: #c8922a;
+    border-radius: 6px;
+    box-shadow: 0 8px 40px rgba(0,0,0,0.6);
+    padding: 28px;
+  }
+  canvas { display: block; cursor: pointer; }
+  #controls {
+    margin-top: 16px;
+    display: flex;
+    gap: 12px;
+  }
+  button {
+    padding: 10px 24px;
+    border: none;
+    border-radius: 8px;
+    font-size: 1rem;
+    cursor: pointer;
+    font-weight: bold;
+    transition: opacity 0.2s;
+  }
+  button:hover { opacity: 0.85; }
+  #btn-pass { background: #4a90d9; color: #fff; }
+  #btn-reset { background: #e05c5c; color: #fff; }
+  #btn-undo { background: #7b68ee; color: #fff; }
+  #msg {
+    margin-top: 12px;
+    font-size: 1rem;
+    min-height: 1.4em;
+    color: #f0c040;
+    letter-spacing: 1px;
+  }
+  #size-select {
+    margin-bottom: 14px;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  #size-select label { font-size: 0.95rem; color: #bbb; }
+  #size-select select {
+    background: #2a2a4a;
+    color: #eee;
+    border: 1px solid #555;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 1rem;
+  }
+</style>
+</head>
+<body>
+<h1>바 둑</h1>
+
+<div id="size-select">
+  <label>바둑판 크기:</label>
+  <select id="board-size">
+    <option value="9">9 × 9</option>
+    <option value="13">13 × 13</option>
+    <option value="19" selected>19 × 19</option>
+  </select>
+</div>
+
+<div id="info-bar">
+  <div class="stone-indicator">
+    <div class="dot black"></div>
+    <span>흑</span>
+  </div>
+  <div id="turn-label" class="active-indicator">흑의 차례</div>
+  <div class="stone-indicator">
+    <div class="dot white"></div>
+    <span>백</span>
+  </div>
+</div>
+
+<div id="score-bar">
+  <div class="score-box">
+    <div class="label">흑 따낸 돌</div>
+    <div class="val" id="black-captures">0</div>
+  </div>
+  <div class="score-box">
+    <div class="label">백 따낸 돌</div>
+    <div class="val" id="white-captures">0</div>
+  </div>
+</div>
+
+<div id="board-wrap">
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="controls">
+  <button id="btn-pass">패스</button>
+  <button id="btn-undo">무르기</button>
+  <button id="btn-reset">새 게임</button>
+</div>
+<div id="msg"></div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+let BOARD_SIZE = 19;
+let CELL = 36;
+let STONE_R;
+let board, turn, captures, history, lastMove, passCount, gameOver;
+
+function initGame() {
+  BOARD_SIZE = parseInt(document.getElementById('board-size').value);
+  CELL = BOARD_SIZE === 19 ? 34 : BOARD_SIZE === 13 ? 42 : 56;
+  STONE_R = CELL * 0.46;
+
+  const total = (BOARD_SIZE - 1) * CELL;
+  canvas.width = total;
+  canvas.height = total;
+
+  board = Array.from({length: BOARD_SIZE}, () => new Array(BOARD_SIZE).fill(0));
+  turn = 1; // 1=흑, -1=백
+  captures = {1: 0, '-1': 0};
+  history = [];
+  lastMove = null;
+  passCount = 0;
+  gameOver = false;
+
+  updateUI();
+  draw();
+}
+
+function cloneBoard(b) {
+  return b.map(r => [...r]);
+}
+
+function getGroup(b, r, c) {
+  const color = b[r][c];
+  const visited = new Set();
+  const liberties = new Set();
+  const stack = [[r, c]];
+  while (stack.length) {
+    const [cr, cc] = stack.pop();
+    const key = cr * BOARD_SIZE + cc;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    for (const [nr, nc] of [[cr-1,cc],[cr+1,cc],[cr,cc-1],[cr,cc+1]]) {
+      if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) continue;
+      const nkey = nr * BOARD_SIZE + nc;
+      if (b[nr][nc] === 0) liberties.add(nkey);
+      else if (b[nr][nc] === color && !visited.has(nkey)) stack.push([nr, nc]);
+    }
+  }
+  return { visited, liberties };
+}
+
+function removeGroup(b, r, c) {
+  const color = b[r][c];
+  const { visited } = getGroup(b, r, c);
+  let count = 0;
+  for (const key of visited) {
+    const gr = Math.floor(key / BOARD_SIZE), gc = key % BOARD_SIZE;
+    b[gr][gc] = 0;
+    count++;
+  }
+  return count;
+}
+
+function boardKey(b) {
+  return b.map(r => r.join('')).join('|');
+}
+
+function placeStone(r, c) {
+  if (gameOver || board[r][c] !== 0) return false;
+
+  const newBoard = cloneBoard(board);
+  newBoard[r][c] = turn;
+
+  // 상대 돌 따내기
+  let captured = 0;
+  for (const [nr, nc] of [[r-1,c],[r+1,c],[r,c-1],[r,c+1]]) {
+    if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) continue;
+    if (newBoard[nr][nc] === -turn) {
+      const { liberties } = getGroup(newBoard, nr, nc);
+      if (liberties.size === 0) captured += removeGroup(newBoard, nr, nc);
+    }
+  }
+
+  // 자충수 확인 (따낸 돌이 없으면)
+  if (captured === 0) {
+    const { liberties } = getGroup(newBoard, r, c);
+    if (liberties.size === 0) return false;
+  }
+
+  // 패 규칙 (Ko) — 이전 상태와 동일하면 금지
+  const newKey = boardKey(newBoard);
+  if (history.length >= 2 && history[history.length - 2].key === newKey) return false;
+
+  history.push({ board: cloneBoard(board), captures: {...captures}, lastMove, passCount, key: boardKey(board) });
+  board = newBoard;
+  captures[turn] += captured;
+  lastMove = [r, c];
+  passCount = 0;
+  turn = -turn;
+  updateUI();
+  draw();
+  return true;
+}
+
+function pass() {
+  if (gameOver) return;
+  history.push({ board: cloneBoard(board), captures: {...captures}, lastMove, passCount, key: boardKey(board) });
+  passCount++;
+  lastMove = null;
+  if (passCount >= 2) {
+    gameOver = true;
+    document.getElementById('msg').textContent = '양측 패스 — 게임 종료!';
+    turn = -turn;
+  }
+  turn = -turn;
+  updateUI();
+  draw();
+}
+
+function undo() {
+  if (history.length === 0) return;
+  const prev = history.pop();
+  board = prev.board;
+  captures = prev.captures;
+  lastMove = prev.lastMove;
+  passCount = prev.passCount;
+  gameOver = false;
+  turn = -turn;
+  updateUI();
+  draw();
+}
+
+function updateUI() {
+  document.getElementById('turn-label').textContent =
+    gameOver ? '게임 종료' : (turn === 1 ? '흑의 차례' : '백의 차례');
+  document.getElementById('black-captures').textContent = captures[1];
+  document.getElementById('white-captures').textContent = captures[-1];
+  if (!gameOver) document.getElementById('msg').textContent = '';
+}
+
+// ---- 별점 위치 ----
+const STAR_POINTS = {
+  19: [[3,3],[3,9],[3,15],[9,3],[9,9],[9,15],[15,3],[15,9],[15,15]],
+  13: [[3,3],[3,6],[3,9],[6,3],[6,6],[6,9],[9,3],[9,6],[9,9]],
+  9: [[2,2],[2,4],[2,6],[4,4],[6,2],[6,4],[6,6]]
+};
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // 격자
+  ctx.strokeStyle = '#7a5c1e';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < BOARD_SIZE; i++) {
+    const x = i * CELL, y = i * CELL;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, (BOARD_SIZE-1)*CELL); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo((BOARD_SIZE-1)*CELL, y); ctx.stroke();
+  }
+
+  // 별점
+  const stars = STAR_POINTS[BOARD_SIZE] || [];
+  ctx.fillStyle = '#7a5c1e';
+  for (const [r, c] of stars) {
+    ctx.beginPath();
+    ctx.arc(c * CELL, r * CELL, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 돌
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      if (board[r][c] !== 0) drawStone(r, c, board[r][c]);
+    }
+  }
+
+  // 마지막 수 표시
+  if (lastMove) {
+    const [lr, lc] = lastMove;
+    ctx.strokeStyle = board[lr][lc] === 1 ? '#fff' : '#000';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(lc * CELL, lr * CELL, STONE_R * 0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawStone(r, c, color) {
+  const x = c * CELL, y = r * CELL;
+  const grad = ctx.createRadialGradient(x - STONE_R*0.3, y - STONE_R*0.3, STONE_R*0.05, x, y, STONE_R);
+  if (color === 1) {
+    grad.addColorStop(0, '#666');
+    grad.addColorStop(1, '#000');
+  } else {
+    grad.addColorStop(0, '#fff');
+    grad.addColorStop(1, '#bbb');
+  }
+  ctx.beginPath();
+  ctx.arc(x, y, STONE_R, 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.strokeStyle = color === 1 ? '#333' : '#999';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+}
+
+canvas.addEventListener('click', e => {
+  if (gameOver) return;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const px = (e.clientX - rect.left) * scaleX;
+  const py = (e.clientY - rect.top) * scaleY;
+  const c = Math.round(px / CELL);
+  const r = Math.round(py / CELL);
+  if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) return;
+  placeStone(r, c);
+});
+
+canvas.addEventListener('mousemove', e => {
+  if (gameOver) return;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const px = (e.clientX - rect.left) * scaleX;
+  const py = (e.clientY - rect.top) * scaleY;
+  const c = Math.round(px / CELL);
+  const r = Math.round(py / CELL);
+  draw();
+  if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && board[r][c] === 0) {
+    ctx.beginPath();
+    ctx.arc(c * CELL, r * CELL, STONE_R, 0, Math.PI * 2);
+    ctx.fillStyle = turn === 1 ? 'rgba(0,0,0,0.35)' : 'rgba(255,255,255,0.45)';
+    ctx.fill();
+  }
+});
+
+document.getElementById('btn-pass').addEventListener('click', pass);
+document.getElementById('btn-undo').addEventListener('click', undo);
+document.getElementById('btn-reset').addEventListener('click', initGame);
+document.getElementById('board-size').addEventListener('change', initGame);
+
+initGame();
+</script>
+</body>
+</html>
