@@ -1,3 +1,4 @@
+import struct
 from datetime import datetime
 
 import numpy as np
@@ -100,6 +101,54 @@ def test_iter_frames_slice(tmp_path):
         got = list(ser.iter_frames(1, 6, 2))
     assert len(got) == 3
     np.testing.assert_array_equal(got[1], frames[3])
+
+
+def smooth16(shape=(64, 64)):
+    gradient = np.linspace(2000, 40000, shape[0] * shape[1]).reshape(shape)
+    return (gradient + RNG.normal(0, 20, shape)).astype(np.uint16)
+
+
+def set_endian_flag(path, little):
+    with open(path, "r+b") as f:
+        f.seek(22)
+        f.write(struct.pack("<i", int(little)))
+
+
+@pytest.mark.parametrize("data_little", [True, False])
+@pytest.mark.parametrize("flag_little", [True, False])
+def test_16bit_byte_order_detected_regardless_of_flag(tmp_path, data_little, flag_little):
+    frames = [smooth16() for _ in range(3)]
+    path = tmp_path / "k.ser"
+    write_ser(path, frames, little_endian=data_little)
+    set_endian_flag(path, flag_little)
+    with SerReader(path) as ser:
+        assert ser.byte_order_source == "detected"
+        for i, f in enumerate(frames):
+            np.testing.assert_array_equal(ser.read_frame(i), f)
+
+
+def test_override_beats_detection(tmp_path):
+    frame = smooth16()
+    path = tmp_path / "l.ser"
+    write_ser(path, [frame], little_endian=True)
+    with SerReader(path, byte_order=">") as ser:
+        assert ser.byte_order_source == "override"
+        np.testing.assert_array_equal(ser.read_frame(0), frame.byteswap())
+
+
+def test_inconclusive_detection_falls_back_to_flag(tmp_path):
+    path = tmp_path / "m.ser"
+    write_ser(path, [np.zeros((16, 16), np.uint16)], little_endian=False)
+    with SerReader(path) as ser:
+        assert ser.byte_order_source == "flag"
+        assert ser.read_frame(0).max() == 0
+
+
+def test_8bit_has_no_byte_order(tmp_path):
+    path = tmp_path / "n.ser"
+    write_ser(path, [rand((4, 4), np.uint8)])
+    with SerReader(path) as ser:
+        assert ser.byte_order_source == "n/a"
 
 
 def test_rejects_non_ser(tmp_path):

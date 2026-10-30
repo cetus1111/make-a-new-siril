@@ -114,11 +114,37 @@ def _parse_header(raw: bytes) -> SerHeader:
     )
 
 
+def _roughness(a: np.ndarray) -> float:
+    """Mean absolute horizontal neighbor difference over the center crop."""
+    h, w = a.shape[:2]
+    crop = a[h // 4: 3 * h // 4, w // 4: 3 * w // 4].astype(np.int32)
+    return float(np.abs(np.diff(crop, axis=1)).mean())
+
+
+def _detect_byte_order(path: Path, header: SerHeader, frame_index: int) -> str | None:
+    """Pick the byte order whose reading of one frame is far smoother; None if unclear.
+
+    Real images are smooth, so the wrong order (high and low bytes swapped) is much rougher.
+    """
+    shape = (header.height, header.width) + ((3,) if header.planes == 3 else ())
+    count = header.width * header.height * header.planes
+    raw = np.fromfile(path, dtype="<u2", count=count, offset=HEADER_SIZE + frame_index * header.frame_nbytes)
+    if raw.size != count:
+        return None
+    raw = raw.reshape(shape)
+    little, big = _roughness(raw), _roughness(raw.byteswap())
+    if max(little, big) < 2 * min(little, big) or max(little, big) == 0:
+        return None
+    return "<" if little < big else ">"
+
+
 class SerReader:
     """Random-access, memory-mapped SER reader. Frames are copied out on read.
 
-    The header's endianness flag is honored unless `byte_order` ('<' or '>') is given;
-    some capture programs write the flag inconsistently.
+    For 16-bit data the byte order is `byte_order` ('<' or '>') if given; otherwise it is
+    detected from the pixel data, because capture programs often write the header flag
+    wrongly. The header flag is only used when detection is inconclusive (e.g. a black frame).
+    `byte_order_source` reports which of 'override', 'detected', 'flag' or 'n/a' (8-bit) was used.
     """
 
     def __init__(self, path: str | Path, byte_order: str | None = None):
@@ -132,8 +158,16 @@ class SerReader:
 
         if h.bytes_per_sample == 1:
             self._dtype = np.dtype("u1")
+            self.byte_order_source = "n/a"
         else:
-            order = byte_order or ("<" if h.little_endian else ">")
+            order = byte_order
+            self.byte_order_source = "override"
+            if order is None and self._count > 0:
+                order = _detect_byte_order(self.path, h, self._count // 2)
+                self.byte_order_source = "detected"
+            if order is None:
+                order = "<" if h.little_endian else ">"
+                self.byte_order_source = "flag"
             self._dtype = np.dtype(order + "u2")
 
         shape = (self._count, h.height, h.width) + ((3,) if h.planes == 3 else ())
