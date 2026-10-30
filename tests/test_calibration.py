@@ -97,6 +97,23 @@ def test_compressed_frames_are_supported(tmp_path):
     np.testing.assert_allclose(got, np.mean(arrays, axis=0, dtype=np.float64), rtol=1e-5)
 
 
+def test_truncated_file_raises(tmp_path):
+    path = write_frames(tmp_path, [RNG.integers(0, 1000, (64, 64), dtype=np.uint16)])[0]
+    path.write_bytes(path.read_bytes()[: 2880 + 1000])
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="truncated"):
+        combine_frames([path, path], method="mean")
+
+
+def test_float32_and_int32_frames(tmp_path):
+    f32 = [RNG.random(SHAPE, dtype=np.float32) for _ in range(3)]
+    i32 = [RNG.integers(-1000, 1000, SHAPE, dtype=np.int32) for _ in range(3)]
+    np.testing.assert_allclose(
+        combine_frames(write_frames(tmp_path, f32, "a"), method="mean").data, np.mean(f32, axis=0), rtol=1e-5)
+    np.testing.assert_allclose(
+        combine_frames(write_frames(tmp_path, i32, "b"), method="mean", reject_outlier_frames=False).data,
+        np.mean(i32, axis=0, dtype=np.float64), rtol=1e-5, atol=1e-3)
+
+
 def test_shape_mismatch_raises(tmp_path):
     paths = write_frames(tmp_path, [np.zeros(SHAPE, np.float32), np.zeros((10, 10), np.float32)])
     with pytest.raises(ValueError):

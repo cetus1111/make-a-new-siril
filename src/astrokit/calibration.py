@@ -31,31 +31,54 @@ def _strip_scaling(header: fits.Header) -> None:
         header.remove(key, ignore_missing=True)
 
 
+_BITPIX_DTYPE = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+
+
 class _FrameReader:
-    """Row-range access to one FITS image. Plain images are memory-mapped; compressed ones are loaded."""
+    """Row-range access to one FITS image through plain file reads.
+
+    Memory-mapping every frame at once makes memory grow with the number of frames, so only the
+    requested rows are read. Tile-compressed frames cannot be sliced this way and are loaded whole.
+    """
 
     def __init__(self, path: Path):
         self.path = path
-        self._hdul = None
-        self._raw = None
+        self._array = None
         self.bscale, self.bzero = 1.0, 0.0
-        hdul = fits.open(path, memmap=True, do_not_scale_image_data=True)
-        for hdu in hdul:
-            if isinstance(hdu, fits.CompImageHDU):
-                break
-            if isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU)) and hdu.header.get("NAXIS", 0) >= 2:
-                self._hdul, self._raw, self.header = hdul, hdu.data, hdu.header.copy()
-                self.bscale = float(hdu.header.get("BSCALE", 1.0))
-                self.bzero = float(hdu.header.get("BZERO", 0.0))
-                break
-        if self._raw is None:
-            hdul.close()
-            img = read_fits(path)
-            self._raw, self.header = img.data, img.header
-        self.shape = tuple(self._raw.shape)
+        with fits.open(path, memmap=False, do_not_scale_image_data=True) as hdul:
+            for hdu in hdul:
+                if isinstance(hdu, fits.CompImageHDU):
+                    break
+                if isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU)) and hdu.header.get("NAXIS", 0) >= 2:
+                    self.header = hdu.header.copy()
+                    self.shape = tuple(hdu.shape)
+                    self._offset = hdu.fileinfo()["datLoc"]
+                    self._dtype = np.dtype(_BITPIX_DTYPE[hdu.header["BITPIX"]])
+                    self.bscale = float(hdu.header.get("BSCALE", 1.0))
+                    self.bzero = float(hdu.header.get("BZERO", 0.0))
+                    return
+        img = read_fits(path)
+        self._array, self.header = img.data, img.header
+        self.shape = tuple(self._array.shape)
+
+    def _read(self, f, plane: int, y: int, nrows: int, out: np.ndarray) -> None:
+        h, w = self.shape[-2:]
+        f.seek(self._offset + (plane * h + y) * w * self._dtype.itemsize)
+        if f.readinto(out) != out.nbytes:
+            raise ValueError(f"{self.path.name} is truncated")
 
     def rows(self, y0: int, y1: int) -> np.ndarray:
-        out = self._raw[..., y0:y1, :].astype(np.float32)
+        """Rows y0..y1 of every plane as float32, shaped (..., y1 - y0, W)."""
+        h, w = self.shape[-2:]
+        if self._array is not None:
+            out = self._array[..., y0:y1, :].astype(np.float32)
+        else:
+            lead = int(np.prod(self.shape[:-2], dtype=np.int64))
+            raw = np.empty((lead, (y1 - y0) * w), self._dtype)
+            with open(self.path, "rb") as f:
+                for plane in range(lead):
+                    self._read(f, plane, y0, y1 - y0, raw[plane])
+            out = raw.astype(np.float32).reshape(self.shape[:-2] + (y1 - y0, w))
         if self.bscale != 1.0:
             out *= self.bscale
         if self.bzero != 0.0:
@@ -64,13 +87,21 @@ class _FrameReader:
 
     def level(self) -> float:
         """Mean of every 8th row (cheap estimate of the frame's brightness)."""
-        return float(np.mean(self._raw[..., ::8, :], dtype=np.float64)) * self.bscale + self.bzero
-
-    def close(self) -> None:
-        self._raw = None
-        if self._hdul is not None:
-            self._hdul.close()
-            self._hdul = None
+        h, w = self.shape[-2:]
+        if self._array is not None:
+            mean = float(np.mean(self._array[..., ::8, :], dtype=np.float64))
+        else:
+            lead = int(np.prod(self.shape[:-2], dtype=np.int64))
+            row = np.empty(w, self._dtype)
+            total = count = 0
+            with open(self.path, "rb") as f:
+                for plane in range(lead):
+                    for y in range(0, h, 8):
+                        self._read(f, plane, y, 1, row)
+                        total += float(row.sum(dtype=np.float64))
+                        count += w
+            mean = total / count
+        return mean * self.bscale + self.bzero
 
 
 @njit(cache=True)
@@ -220,55 +251,51 @@ def combine_frames(
         raise ValueError("no frames given")
 
     readers = [_FrameReader(p) for p in paths]
-    try:
-        shape = readers[0].shape
-        for r in readers:
-            if r.shape != shape:
-                raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
-        if subtract is not None and subtract.shape != shape:
-            raise ValueError(f"subtract image has shape {subtract.shape}, expected {shape}")
+    shape = readers[0].shape
+    for r in readers:
+        if r.shape != shape:
+            raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
+    if subtract is not None and subtract.shape != shape:
+        raise ValueError(f"subtract image has shape {subtract.shape}, expected {shape}")
 
-        levels = np.array([r.level() for r in readers])
-        keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
-        used = [r for r, k in zip(readers, keep) if k]
-        n = len(used)
+    levels = np.array([r.level() for r in readers])
+    keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
+    used = [r for r, k in zip(readers, keep) if k]
+    n = len(used)
 
-        factors = np.ones(n)
-        if normalize:
-            net = levels[keep] - (float(np.mean(subtract, dtype=np.float64)) if subtract is not None else 0.0)
-            factors = float(np.median(net)) / net
+    factors = np.ones(n)
+    if normalize:
+        net = levels[keep] - (float(np.mean(subtract, dtype=np.float64)) if subtract is not None else 0.0)
+        factors = float(np.median(net)) / net
 
-        h, w = shape[-2:]
-        lead = int(np.prod(shape[:-2], dtype=np.int64))
-        rows_per_strip = max(1, min(h, max_strip_bytes // (n * lead * w * 4)))
-        out = np.empty(shape, np.float32)
-        for y0 in range(0, h, rows_per_strip):
-            y1 = min(h, y0 + rows_per_strip)
-            sub = None if subtract is None else subtract[..., y0:y1, :].reshape(-1, w)
-            stack = np.empty((n, lead * (y1 - y0), w), np.float32)
-            for i, r in enumerate(used):
-                part = r.rows(y0, y1).reshape(-1, w)
-                if sub is not None:
-                    part -= sub
-                if factors[i] != 1.0:
-                    part *= factors[i]
-                stack[i] = part
-            if method == "mean":
-                res = stack.mean(axis=0, dtype=np.float32)
-            elif method == "median":
-                res = np.median(stack, axis=0)
-            else:
-                res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), method == "winsorized")
-            out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
+    h, w = shape[-2:]
+    lead = int(np.prod(shape[:-2], dtype=np.int64))
+    rows_per_strip = max(1, min(h, max_strip_bytes // (n * lead * w * 4)))
+    out = np.empty(shape, np.float32)
+    for y0 in range(0, h, rows_per_strip):
+        y1 = min(h, y0 + rows_per_strip)
+        sub = None if subtract is None else subtract[..., y0:y1, :].reshape(-1, w)
+        stack = np.empty((n, lead * (y1 - y0), w), np.float32)
+        for i, r in enumerate(used):
+            part = r.rows(y0, y1).reshape(-1, w)
+            if sub is not None:
+                part -= sub
+            if factors[i] != 1.0:
+                part *= factors[i]
+            stack[i] = part
+        if method == "mean":
+            res = stack.mean(axis=0, dtype=np.float32)
+        elif method == "median":
+            res = np.median(stack, axis=0)
+        else:
+            res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), method == "winsorized")
+        out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
 
-        header = used[0].header.copy()
-        _strip_scaling(header)
-        header["NCOMBINE"] = (n, "number of frames combined")
-        header["HISTORY"] = f"astrokit combine method={method}"
-        return MasterFrame(out, header, [r.path for r in used], [r.path for r, k in zip(readers, keep) if not k])
-    finally:
-        for r in readers:
-            r.close()
+    header = used[0].header.copy()
+    _strip_scaling(header)
+    header["NCOMBINE"] = (n, "number of frames combined")
+    header["HISTORY"] = f"astrokit combine method={method}"
+    return MasterFrame(out, header, [r.path for r in used], [r.path for r, k in zip(readers, keep) if not k])
 
 
 def make_master_bias(paths: Sequence[str | Path], **kwargs) -> MasterFrame:
