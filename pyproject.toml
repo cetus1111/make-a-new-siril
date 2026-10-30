@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astrokit"
+version = "0.1.0"
+description = "Fast, CPU-first astrophotography calibration, alignment and stacking"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "scipy",
+    "astropy",
+    "numba",
+    "opencv-python",
+    "scikit-image",
+    "astroalign",
+    "sep",
+    "PySide6",
+    "pyqtgraph",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
