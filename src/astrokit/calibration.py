@@ -11,7 +11,9 @@ Calibration is pixel-wise, so Bayer data can be calibrated before debayering.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,23 +69,22 @@ class _FrameReader:
         if f.readinto(out) != out.nbytes:
             raise ValueError(f"{self.path.name} is truncated")
 
-    def rows(self, y0: int, y1: int) -> np.ndarray:
-        """Rows y0..y1 of every plane as float32, shaped (..., y1 - y0, W)."""
-        h, w = self.shape[-2:]
+    def rows_into(self, y0: int, y1: int, out: np.ndarray) -> None:
+        """Write rows y0..y1 of every plane into `out`, a float32 array shaped (planes * (y1 - y0), W)."""
+        w = self.shape[-1]
         if self._array is not None:
-            out = self._array[..., y0:y1, :].astype(np.float32)
+            out[...] = self._array[..., y0:y1, :].reshape(-1, w)
         else:
             lead = int(np.prod(self.shape[:-2], dtype=np.int64))
             raw = np.empty((lead, (y1 - y0) * w), self._dtype)
             with open(self.path, "rb") as f:
                 for plane in range(lead):
                     self._read(f, plane, y0, y1 - y0, raw[plane])
-            out = raw.astype(np.float32).reshape(self.shape[:-2] + (y1 - y0, w))
+            out[...] = raw.reshape(-1, w)
         if self.bscale != 1.0:
             out *= self.bscale
         if self.bzero != 0.0:
             out += self.bzero
-        return out
 
     def level(self) -> float:
         """Mean of every 8th row (cheap estimate of the frame's brightness)."""
@@ -321,6 +322,7 @@ def combine_frames(
     normalize: bool = False,
     reject_outlier_frames: bool = True,
     max_strip_bytes: int = 256_000_000,
+    workers: int | None = None,
 ) -> MasterFrame:
     """Combine same-sized FITS frames into one float32 image.
 
@@ -330,6 +332,7 @@ def combine_frames(
     subtract: image removed from every frame first (e.g. master bias for flats).
     normalize: scale every frame to the same brightness after `subtract` (for flats).
     reject_outlier_frames: drop frames whose overall brightness is far from the others.
+    workers: threads used to read and convert frames (default: one per CPU core, at most one per frame).
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
@@ -339,48 +342,54 @@ def combine_frames(
     if not paths:
         raise ValueError("no frames given")
 
-    readers = [_FrameReader(p) for p in paths]
-    shape = readers[0].shape
-    for r in readers:
-        if r.shape != shape:
-            raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
-    if subtract is not None and subtract.shape != shape:
-        raise ValueError(f"subtract image has shape {subtract.shape}, expected {shape}")
+    workers = max(1, min(len(paths), os.cpu_count() or 4) if workers is None else workers)
+    with ThreadPoolExecutor(workers) as pool:
+        readers = list(pool.map(_FrameReader, paths))
+        shape = readers[0].shape
+        for r in readers:
+            if r.shape != shape:
+                raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
+        if subtract is not None and subtract.shape != shape:
+            raise ValueError(f"subtract image has shape {subtract.shape}, expected {shape}")
 
-    levels = np.array([r.level() for r in readers])
-    keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
-    used = [r for r, k in zip(readers, keep) if k]
-    n = len(used)
+        levels = np.array(list(pool.map(_FrameReader.level, readers)))
+        keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
+        used = [r for r, k in zip(readers, keep) if k]
+        n = len(used)
 
-    factors = np.ones(n)
-    if normalize:
-        net = levels[keep] - (float(np.mean(subtract, dtype=np.float64)) if subtract is not None else 0.0)
-        factors = float(np.median(net)) / net
+        factors = np.ones(n)
+        if normalize:
+            net = levels[keep] - (float(np.mean(subtract, dtype=np.float64)) if subtract is not None else 0.0)
+            factors = float(np.median(net)) / net
 
-    h, w = shape[-2:]
-    lead = int(np.prod(shape[:-2], dtype=np.int64))
-    rows_per_strip = max(1, min(h, max_strip_bytes // (n * lead * w * 4)))
-    out = np.empty(shape, np.float32)
-    for y0 in range(0, h, rows_per_strip):
-        y1 = min(h, y0 + rows_per_strip)
-        sub = None if subtract is None else subtract[..., y0:y1, :].reshape(-1, w)
-        stack = np.empty((n, lead * (y1 - y0), w), np.float32)
-        for i, r in enumerate(used):
-            part = r.rows(y0, y1).reshape(-1, w)
-            if sub is not None:
-                part -= sub
-            if factors[i] != 1.0:
-                part *= factors[i]
-            stack[i] = part
-        if method == "mean":
-            res = stack.mean(axis=0, dtype=np.float32)
-        elif method == "median":
-            res = np.median(stack, axis=0)
-        elif method == "sigma":
-            res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
-        else:
-            res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
-        out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
+        h, w = shape[-2:]
+        lead = int(np.prod(shape[:-2], dtype=np.int64))
+        rows_per_strip = max(1, min(h, max_strip_bytes // (n * lead * w * 4)))
+        buffer = np.empty(n * lead * rows_per_strip * w, np.float32)
+        out = np.empty(shape, np.float32)
+        for y0 in range(0, h, rows_per_strip):
+            y1 = min(h, y0 + rows_per_strip)
+            sub = None if subtract is None else subtract[..., y0:y1, :].reshape(-1, w)
+            stack = buffer[: n * lead * (y1 - y0) * w].reshape(n, lead * (y1 - y0), w)
+
+            def fill(i: int) -> None:
+                part = stack[i]
+                used[i].rows_into(y0, y1, part)
+                if sub is not None:
+                    part -= sub
+                if factors[i] != 1.0:
+                    part *= factors[i]
+
+            list(pool.map(fill, range(n)))
+            if method == "mean":
+                res = stack.mean(axis=0, dtype=np.float32)
+            elif method == "median":
+                res = np.median(stack, axis=0)
+            elif method == "sigma":
+                res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
+            else:
+                res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
+            out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
 
     header = used[0].header.copy()
     _strip_scaling(header)

@@ -87,6 +87,15 @@ def test_strip_size_does_not_change_result(tmp_path):
     np.testing.assert_array_equal(big, tiny)
 
 
+def test_worker_count_does_not_change_result(tmp_path):
+    arrays = [RNG.integers(0, 65535, SHAPE, dtype=np.uint16, endpoint=True) for _ in range(7)]
+    paths = write_frames(tmp_path, arrays)
+    one = combine_frames(paths, method="sigma", workers=1, reject_outlier_frames=False).data
+    for workers in (2, 4, 16):
+        many = combine_frames(paths, method="sigma", workers=workers, max_strip_bytes=1, reject_outlier_frames=False).data
+        np.testing.assert_array_equal(one, many)
+
+
 def test_uint16_with_bzero_is_read_correctly(tmp_path):
     arrays = [RNG.integers(0, 65535, SHAPE, dtype=np.uint16, endpoint=True) for _ in range(4)]
     paths = write_frames(tmp_path, arrays)
