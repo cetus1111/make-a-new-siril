@@ -314,7 +314,7 @@ class MasterFrame:
 def combine_frames(
     paths: Sequence[str | Path],
     *,
-    method: str = "winsorized",
+    method: str = "sigma",
     sigma_low: float = 3.0,
     sigma_high: float = 3.0,
     iterations: int = 10,
