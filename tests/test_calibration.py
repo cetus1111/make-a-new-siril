@@ -3,7 +3,9 @@ import pytest
 from astropy.io import fits
 
 from astrokit.calibration import (
+    _clip_mean,
     _outlier_frames,
+    _sigma_clip_fast,
     calibrate_files,
     calibrate_frame,
     combine_frames,
@@ -44,6 +46,21 @@ def test_sigma_rejects_huge_outlier_when_there_are_enough_frames(tmp_path):
     frames[3][5, 6] += 20000
     master = combine_frames(write_frames(tmp_path, frames), method="sigma", reject_outlier_frames=False)
     assert abs(master.data[5, 6] - 500) < 10
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 9, 10, 20, 33, 50])
+@pytest.mark.parametrize("low,high", [(3.0, 3.0), (2.0, 4.0), (1.0, 1.5)])
+def test_fast_sigma_clip_matches_reference_kernel(n, low, high):
+    stack = RNG.normal(500, 12, (n, 40, 100)).astype(np.float32)
+    stack[RNG.integers(0, n, 200), RNG.integers(0, 40, 200), RNG.integers(0, 100, 200)] += 3000
+    stack[:, 0, :] = 100.0
+    stack[:, 1, :] = np.round(stack[:, 1, :])
+    stack[0, 2, :5] = 0.0
+    stack[:, 3, :] = np.round(stack[:, 3, :] / 40) * 40
+    for iterations in (1, 10):
+        np.testing.assert_allclose(
+            _sigma_clip_fast(stack, low, high, iterations), _clip_mean(stack, low, high, iterations, False),
+            rtol=1e-6, atol=1e-4)
 
 
 def test_clipping_leaves_clean_gaussian_data_almost_untouched(tmp_path):

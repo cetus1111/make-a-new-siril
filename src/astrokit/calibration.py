@@ -204,6 +204,95 @@ def _clip_mean(stack, low, high, iterations, winsorized):
     return out
 
 
+@njit(parallel=True, cache=True)
+def _sigma_clip_fast(stack, low, high, iterations):
+    """Same result as `_clip_mean(..., winsorized=False)`, much faster.
+
+    Fast path (no sorting): the first pass rejects nothing exactly when max - high*sigma <= median
+    <= min + low*sigma, and "median >= L" is the same as "at most (n-1)//2 values are below L".
+    Counting needs no sort, and the test is made conservative, so the path is only taken when
+    nothing would be rejected. Otherwise the values are sorted once; rejected values are always the
+    extremes of the sorted values, so the kept set is a window [lo, hi) that only shrinks, and its
+    mean and variance come from prefix sums of shifted values.
+    """
+    n, h, w = stack.shape
+    out = np.empty((h, w), np.float32)
+    kk = (n - 1) // 2
+    for y in prange(h):
+        vals = np.empty(n, np.float64)
+        s1 = np.empty(n + 1, np.float64)
+        s2 = np.empty(n + 1, np.float64)
+        for x in range(w):
+            for i in range(n):
+                vals[i] = stack[i, y, x]
+            if n >= 3:
+                total = 0.0
+                mn = vals[0]
+                mx = vals[0]
+                for i in range(n):
+                    v = vals[i]
+                    total += v
+                    mn = min(mn, v)
+                    mx = max(mx, v)
+                mean = total / n
+                ss = 0.0
+                for i in range(n):
+                    d = vals[i] - mean
+                    ss += d * d
+                if ss == 0.0:
+                    out[y, x] = mean
+                    continue
+                sigma0 = math.sqrt(ss / (n - 1))
+                margin = 1e-9 * (abs(mn) + abs(mx) + sigma0 + 1.0)
+                lo_lim = mx - high * sigma0 + margin
+                hi_lim = mn + low * sigma0 - margin
+                below = 0
+                above = 0
+                for i in range(n):
+                    below += vals[i] < lo_lim
+                    above += vals[i] > hi_lim
+                if below <= kk and above <= kk:
+                    out[y, x] = mean
+                    continue
+            shift = _sort_median(vals, n)
+            s1[0] = 0.0
+            s2[0] = 0.0
+            for i in range(n):
+                d = vals[i] - shift
+                s1[i + 1] = s1[i] + d
+                s2[i + 1] = s2[i] + d * d
+            lo = 0
+            hi = n
+            center = shift
+            for _ in range(iterations):
+                m = hi - lo
+                if m < 3:
+                    break
+                mid = lo + m // 2
+                center = vals[mid] if m % 2 == 1 else 0.5 * (vals[mid - 1] + vals[mid])
+                sum1 = s1[hi] - s1[lo]
+                var = ((s2[hi] - s2[lo]) - sum1 * sum1 / m) / (m - 1)
+                sigma = math.sqrt(var) if var > 0.0 else 0.0
+                lo_thr = center - low * sigma
+                hi_thr = center + high * sigma
+                new_lo = lo
+                while new_lo < hi and vals[new_lo] < lo_thr:
+                    new_lo += 1
+                new_hi = hi
+                while new_hi > new_lo and vals[new_hi - 1] > hi_thr:
+                    new_hi -= 1
+                if new_lo == lo and new_hi == hi:
+                    break
+                lo = new_lo
+                hi = new_hi
+            m = hi - lo
+            if m == 0:
+                out[y, x] = center
+            else:
+                out[y, x] = shift + (s1[hi] - s1[lo]) / m
+    return out
+
+
 def _outlier_frames(levels: np.ndarray, kappa: float = 5.0, floor: float = 0.02) -> np.ndarray:
     """Flag frames whose brightness is far from the rest (e.g. an overexposed flat)."""
     if len(levels) < 3:
@@ -287,8 +376,10 @@ def combine_frames(
             res = stack.mean(axis=0, dtype=np.float32)
         elif method == "median":
             res = np.median(stack, axis=0)
+        elif method == "sigma":
+            res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
         else:
-            res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), method == "winsorized")
+            res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
         out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
 
     header = used[0].header.copy()
