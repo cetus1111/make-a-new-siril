@@ -25,6 +25,7 @@ from astrokit.io import read_fits, write_fits
 
 METHODS = ("mean", "median", "sigma", "winsorized")
 FLAT_FLOOR = 0.05
+SIGMA_MIN_FRAMES = 10
 _SCALE_KEYS = ("BZERO", "BSCALE", "BLANK")
 
 
@@ -309,6 +310,7 @@ class MasterFrame:
     header: fits.Header
     used: list[Path]
     rejected: list[Path]
+    method: str
 
 
 def combine_frames(
@@ -323,12 +325,15 @@ def combine_frames(
     reject_outlier_frames: bool = True,
     max_strip_bytes: int = 256_000_000,
     workers: int | None = None,
+    auto_winsorize: bool = True,
 ) -> MasterFrame:
     """Combine same-sized FITS frames into one float32 image.
 
     method: 'mean', 'median', 'sigma' or 'winsorized'. Both clipping methods iteratively reject values
     beyond sigma_low/sigma_high from the median. 'sigma' uses the plain standard deviation, which cannot
-    flag a single large outlier among fewer than ~11 frames; 'winsorized' estimates sigma robustly and can.
+    flag a single large outlier among fewer than 10 frames; 'winsorized' estimates sigma robustly and can.
+    auto_winsorize: with fewer than SIGMA_MIN_FRAMES frames 'sigma' is replaced by 'winsorized'
+    (MasterFrame.method tells which one ran). Pass False for plain sigma clipping at any frame count.
     subtract: image removed from every frame first (e.g. master bias for flats).
     normalize: scale every frame to the same brightness after `subtract` (for flats).
     reject_outlier_frames: drop frames whose overall brightness is far from the others.
@@ -356,6 +361,7 @@ def combine_frames(
         keep = ~_outlier_frames(levels) if reject_outlier_frames else np.ones(len(readers), bool)
         used = [r for r, k in zip(readers, keep) if k]
         n = len(used)
+        effective = "winsorized" if method == "sigma" and auto_winsorize and n < SIGMA_MIN_FRAMES else method
 
         factors = np.ones(n)
         if normalize:
@@ -381,11 +387,11 @@ def combine_frames(
                     part *= factors[i]
 
             list(pool.map(fill, range(n)))
-            if method == "mean":
+            if effective == "mean":
                 res = stack.mean(axis=0, dtype=np.float32)
-            elif method == "median":
+            elif effective == "median":
                 res = np.median(stack, axis=0)
-            elif method == "sigma":
+            elif effective == "sigma":
                 res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
             else:
                 res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
@@ -394,8 +400,9 @@ def combine_frames(
     header = used[0].header.copy()
     _strip_scaling(header)
     header["NCOMBINE"] = (n, "number of frames combined")
-    header["HISTORY"] = f"astrokit combine method={method}"
-    return MasterFrame(out, header, [r.path for r in used], [r.path for r, k in zip(readers, keep) if not k])
+    header["HISTORY"] = f"astrokit combine method={effective}"
+    rejected = [r.path for r, k in zip(readers, keep) if not k]
+    return MasterFrame(out, header, [r.path for r in used], rejected, effective)
 
 
 def make_master_bias(paths: Sequence[str | Path], **kwargs) -> MasterFrame:

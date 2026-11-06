@@ -41,6 +41,30 @@ def test_winsorized_rejects_single_huge_outlier_among_few_frames(tmp_path):
     assert abs(combine_frames(paths, method="median", reject_outlier_frames=False).data[5, 6] - 500) < 20
 
 
+def test_sigma_switches_to_winsorized_below_ten_frames(tmp_path):
+    for n, expected in ((7, "winsorized"), (9, "winsorized"), (10, "sigma")):
+        frames = noisy(np.full(SHAPE, 500.0, np.float32), n)
+        frames[3][5, 6] += 20000
+        auto = combine_frames(write_frames(tmp_path, frames, f"a{n}_"), reject_outlier_frames=False)
+        assert auto.method == expected
+        assert abs(auto.data[5, 6] - 500) < 20
+
+    frames = noisy(np.full(SHAPE, 500.0, np.float32), 7)
+    frames[3][5, 6] += 20000
+    paths = write_frames(tmp_path, frames, "b_")
+    plain = combine_frames(paths, method="sigma", auto_winsorize=False, reject_outlier_frames=False)
+    assert plain.method == "sigma" and plain.data[5, 6] > 1000
+    assert combine_frames(paths, method="winsorized", reject_outlier_frames=False).method == "winsorized"
+    assert combine_frames(paths, method="mean", reject_outlier_frames=False).method == "mean"
+
+
+def test_frame_count_for_switch_is_after_outlier_frame_rejection(tmp_path):
+    frames = noisy(np.full(SHAPE, 500.0, np.float32), 10)
+    frames[9] = frames[9] + 30000
+    result = combine_frames(write_frames(tmp_path, frames), method="sigma")
+    assert len(result.rejected) == 1 and len(result.used) == 9 and result.method == "winsorized"
+
+
 def test_sigma_rejects_huge_outlier_when_there_are_enough_frames(tmp_path):
     frames = noisy(np.full(SHAPE, 500.0, np.float32), 20)
     frames[3][5, 6] += 20000
@@ -68,7 +92,7 @@ def test_clipping_leaves_clean_gaussian_data_almost_untouched(tmp_path):
     paths = write_frames(tmp_path, frames)
     plain = np.mean(frames, axis=0)
     for method in ("sigma", "winsorized"):
-        got = combine_frames(paths, method=method, reject_outlier_frames=False).data
+        got = combine_frames(paths, method=method, auto_winsorize=False, reject_outlier_frames=False).data
         assert np.abs(got - plain).mean() < 1.0
         assert abs(got.mean() - plain.mean()) < 0.3
 
@@ -82,17 +106,18 @@ def test_median_and_mean_match_numpy(tmp_path):
 
 def test_strip_size_does_not_change_result(tmp_path):
     paths = write_frames(tmp_path, noisy(np.full(SHAPE, 300.0, np.float32), 6))
-    big = combine_frames(paths, method="sigma").data
-    tiny = combine_frames(paths, method="sigma", max_strip_bytes=1).data
+    big = combine_frames(paths, method="sigma", auto_winsorize=False).data
+    tiny = combine_frames(paths, method="sigma", auto_winsorize=False, max_strip_bytes=1).data
     np.testing.assert_array_equal(big, tiny)
 
 
 def test_worker_count_does_not_change_result(tmp_path):
     arrays = [RNG.integers(0, 65535, SHAPE, dtype=np.uint16, endpoint=True) for _ in range(7)]
     paths = write_frames(tmp_path, arrays)
-    one = combine_frames(paths, method="sigma", workers=1, reject_outlier_frames=False).data
+    kw = dict(method="sigma", auto_winsorize=False, reject_outlier_frames=False)
+    one = combine_frames(paths, workers=1, **kw).data
     for workers in (2, 4, 16):
-        many = combine_frames(paths, method="sigma", workers=workers, max_strip_bytes=1, reject_outlier_frames=False).data
+        many = combine_frames(paths, workers=workers, max_strip_bytes=1, **kw).data
         np.testing.assert_array_equal(one, many)
 
 
