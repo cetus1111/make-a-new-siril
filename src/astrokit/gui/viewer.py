@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
+from astrokit.gui.background_panel import BackgroundPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.io import read_fits
@@ -234,6 +235,7 @@ class ViewerWindow(QMainWindow):
         self.view_menu.addAction(self.pipeline_dock.toggleViewAction())
         self.resizeDocks([self.pipeline_dock], [390], Qt.Orientation.Horizontal)
         self._build_calibration_menu()
+        self._build_background_menu()
 
     def _build_calibration_menu(self) -> None:
         """The 보정 menu runs the steps one at a time, like Siril, with the all-at-once run at the end."""
@@ -246,8 +248,6 @@ class ViewerWindow(QMainWindow):
             ("calibrate", "라이트 보정", "라이트에서 마스터 다크(또는 바이어스)를 빼고 마스터 플랫으로 나눠 calibrated 폴더에 저장하고 작업 프레임으로 넘깁니다"),
             ("register", "정렬", "작업 프레임(비어 있으면 라이트)을 별 기준으로 정렬해 registered 폴더에 저장하고 작업 프레임으로 넘깁니다"),
             ("stack", "합성", "작업 프레임(정렬된 프레임)을 합성해 결과 파일로 저장합니다"),
-            None,
-            ("background", "배경 추출", "지금 열려 있는 이미지(없으면 합성 결과)에서 하늘 그라디언트를 제거해 *_bkg.fits로 저장하고 엽니다"),
         ]
         self.step_actions: dict[str, QAction] = {}
         for entry in entries:
@@ -273,25 +273,77 @@ class ViewerWindow(QMainWindow):
         menu.addAction(self.cancel_action)
         self.pipeline_panel.runningChanged.connect(self._on_job_running)
 
+    def _build_background_menu(self) -> None:
+        """The 배경 추출 menu works on the image library: results pile up there and any of them can be cleaned."""
+        self.background_panel = BackgroundPanel()
+        self.background_panel.resultReady.connect(self.open_path)
+        self.background_panel.openRequested.connect(self.open_path)
+        self.background_panel.runningChanged.connect(self._on_job_running)
+        self.pipeline_panel.imageSaved.connect(self.background_panel.add_image)
+        self.background_dock = QDockWidget("배경 추출", self)
+        self.background_dock.setWidget(self.background_panel)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.background_dock)
+        self.tabifyDockWidget(self.pipeline_dock, self.background_dock)
+        self.pipeline_dock.raise_()
+        self.view_menu.addAction(self.background_dock.toggleViewAction())
+
+        menu = self.menuBar().addMenu("배경 추출")
+        self.bg_run_action = QAction("선택한 이미지 배경 추출", self)
+        self.bg_run_action.setStatusTip("라이브러리에서 고른 이미지의 하늘 그라디언트를 제거해 *_bkg.fits로 저장하고 라이브러리에 추가합니다")
+        self.bg_run_action.triggered.connect(self._run_background)
+        self.bg_add_action = QAction("열린 이미지를 라이브러리에 추가", self)
+        self.bg_add_action.setStatusTip("지금 뷰어에 열려 있는 파일을 배경 추출 라이브러리에 넣습니다")
+        self.bg_add_action.triggered.connect(self._add_open_image)
+        self.bg_show_action = QAction("라이브러리 보기", self)
+        self.bg_show_action.setStatusTip("배경 추출 패널(이미지 라이브러리와 설정)을 앞으로 가져옵니다")
+        self.bg_show_action.triggered.connect(self._show_background_panel)
+        self.bg_cancel_action = QAction("작업 취소", self)
+        self.bg_cancel_action.setEnabled(False)
+        self.bg_cancel_action.triggered.connect(self.background_panel.cancel)
+        menu.addAction(self.bg_run_action)
+        menu.addSeparator()
+        menu.addAction(self.bg_add_action)
+        menu.addAction(self.bg_show_action)
+        menu.addSeparator()
+        menu.addAction(self.bg_cancel_action)
+
+    def _show_background_panel(self) -> None:
+        self.background_dock.show()
+        self.background_dock.raise_()
+
+    def _run_background(self) -> None:
+        self._show_background_panel()
+        self.background_panel.run()
+
+    def _add_open_image(self) -> None:
+        if self._path is None:
+            self._info.setText("열려 있는 파일이 없습니다")
+            return
+        self._show_background_panel()
+        self.background_panel.add_image(self._path)
+
     def _show_pipeline_panel(self) -> None:
         self.pipeline_dock.show()
         self.pipeline_dock.raise_()
 
     def _run_step(self, step: str) -> None:
         self._show_pipeline_panel()
-        if step == "background":
-            self.pipeline_panel.run_step(step, source=self._path)
-        else:
-            self.pipeline_panel.run_step(step)
+        self.pipeline_panel.run_step(step)
 
     def _run_all(self) -> None:
         self._show_pipeline_panel()
         self.pipeline_panel.start()
 
-    def _on_job_running(self, running: bool) -> None:
+    def _on_job_running(self, _running: bool = False) -> None:
+        """One job at a time: while either panel runs, the other one cannot start."""
+        pipeline, background = self.pipeline_panel.running, self.background_panel.running
         for action in (*self.step_actions.values(), self.all_action):
-            action.setEnabled(not running)
-        self.cancel_action.setEnabled(running)
+            action.setEnabled(not pipeline and not background)
+        self.cancel_action.setEnabled(pipeline)
+        self.bg_run_action.setEnabled(not pipeline and not background)
+        self.bg_cancel_action.setEnabled(background)
+        self.pipeline_panel.set_blocked(background)
+        self.background_panel.set_blocked(pipeline)
 
     def _build_status(self) -> None:
         self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")
@@ -444,10 +496,11 @@ class ViewerWindow(QMainWindow):
             self.open_path(paths[0])
 
     def closeEvent(self, event) -> None:
-        if self.pipeline_panel.running and QMessageBox.question(
-            self, "작업 중", "보정·정렬·합성이 진행 중입니다. 취소하고 닫을까요?",
+        if (self.pipeline_panel.running or self.background_panel.running) and QMessageBox.question(
+            self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
             return
+        self.background_panel.shutdown()
         self.pipeline_panel.shutdown()
         super().closeEvent(event)

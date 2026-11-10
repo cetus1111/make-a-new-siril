@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from astrokit.background import BackgroundSettings
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import PipelineJob, TaskJob, prepare_worker, shutdown_workers
 from astrokit.pipeline import (
@@ -56,16 +55,12 @@ LIST_TITLES = {**KIND_TITLES, "sequence": "작업 프레임"}
 METHODS = [("시그마 클리핑", "sigma"), ("윈저라이즈드 시그마", "winsorized"), ("평균", "mean"), ("중앙값", "median")]
 MODELS = [("이동만", "shift"), ("이동 + 회전 + 배율 (닮음)", "similarity"), ("어파인", "affine"), ("호모그래피", "homography")]
 INTERPOLATIONS = [("란초스 (고품질)", "lanczos"), ("3차", "cubic"), ("선형", "linear")]
-BACKGROUND_MODELS = [("다항식", "polynomial"), ("RBF (국소 변화 추종)", "rbf")]
-BACKGROUND_CORRECTIONS = [("빼기 (빛 공해·달빛)", "subtract"), ("나누기 (비네팅)", "divide")]
 STAGE_LABELS = {"bias": "마스터 바이어스", "dark": "마스터 다크", "flat": "마스터 플랫", "calibrate": "라이트 보정",
-                "analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장", "stack": "합성", "save": "저장",
-                "sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거"}
+                "analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장", "stack": "합성", "save": "저장"}
 STAGE_WEIGHTS = {"bias": 5, "dark": 10, "flat": 10, "analyze": 35, "stack": 35, "save": 5}
 STEP_WEIGHTS = {
     "bias": {"bias": 100}, "dark": {"dark": 100}, "flat": {"flat": 100}, "calibrate": {"calibrate": 100},
     "register": {"analyze": 35, "register": 65}, "stack": {"analyze": 10, "stack": 85, "save": 5},
-    "background": {"sample": 35, "fit": 10, "apply": 35, "save": 20},
 }
 _NOT_FRAMES = ("master", "pp_", "r_")
 
@@ -196,12 +191,14 @@ class FileList(QGroupBox):
 
 
 class PipelinePanel(QWidget):
-    resultReady = Signal(str)
+    resultReady = Signal(str)  # a file worth showing in the viewer
+    imageSaved = Signal(str)  # a finished image (stack result): it goes into the background-extraction library
     runningChanged = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._job = None
+        self._blocked = False
         self._output: Path | None = None
         self._auto_folder = ""
         self._stages: list[str] = []
@@ -232,7 +229,6 @@ class PipelinePanel(QWidget):
         settings_layout = QVBoxLayout(settings_page)
         settings_layout.addWidget(self._build_masters())
         settings_layout.addWidget(self._build_settings())
-        settings_layout.addWidget(self._build_background())
         settings_layout.addWidget(self._build_output())
         settings_layout.addStretch(1)
         self.tabs = QTabWidget()
@@ -318,38 +314,6 @@ class PipelinePanel(QWidget):
         form.addRow("기준 프레임", self.reference_spin)
         return box
 
-    def _build_background(self) -> QGroupBox:
-        box = QGroupBox("배경 추출 (하늘 그라디언트 제거)")
-        form = QFormLayout(box)
-        self.bg_model_box = self._combo(BACKGROUND_MODELS)
-        self.bg_model_box.setToolTip("다항식: 부드러운 전체 기울기·휘어짐에 강합니다 (기본).\nRBF: 모서리의 국소적인 빛 번짐처럼 다항식으로 안 맞는 배경도 따라갑니다")
-        self.bg_order_spin = QSpinBox()
-        self.bg_order_spin.setRange(1, 6)
-        self.bg_order_spin.setValue(3)
-        self.bg_order_spin.setToolTip("다항식 차수. 1은 기울어진 평면, 높을수록 복잡한 배경을 따라가지만 대상까지 깎을 수 있습니다")
-        self.bg_grid_spin = QSpinBox()
-        self.bg_grid_spin.setRange(4, 40)
-        self.bg_grid_spin.setValue(12)
-        self.bg_grid_spin.setToolTip("이미지 긴 변을 몇 칸으로 나눠 배경 밝기를 잴지")
-        self.bg_tolerance_spin = QDoubleSpinBox()
-        self.bg_tolerance_spin.setRange(1.0, 6.0)
-        self.bg_tolerance_spin.setSingleStep(0.1)
-        self.bg_tolerance_spin.setDecimals(1)
-        self.bg_tolerance_spin.setValue(2.5)
-        self.bg_tolerance_spin.setToolTip("곡면보다 이만큼(σ) 넘게 밝은 칸은 성운·은하로 보고 배경에서 뺍니다. 작을수록 엄격합니다")
-        self.bg_correction_box = self._combo(BACKGROUND_CORRECTIONS)
-        self.bg_correction_box.setToolTip("빼기: 빛 공해·달빛 같은 더해진 그라디언트\n나누기: 비네팅 같은 곱해진 밝기 불균일")
-        self.bg_model_box.currentIndexChanged.connect(
-            lambda: self.bg_order_spin.setEnabled(self.bg_model_box.currentData() == "polynomial"))
-        self.bg_save_model_box = QCheckBox("제거한 배경 곡면도 파일로 저장")
-        form.addRow("곡면 모델", self.bg_model_box)
-        form.addRow("다항식 차수", self.bg_order_spin)
-        form.addRow("격자 칸 수", self.bg_grid_spin)
-        form.addRow("제외 강도 (σ)", self.bg_tolerance_spin)
-        form.addRow("보정 방식", self.bg_correction_box)
-        form.addRow("", self.bg_save_model_box)
-        return box
-
     def _build_output(self) -> QGroupBox:
         box = QGroupBox("출력")
         layout = QVBoxLayout(box)
@@ -431,15 +395,6 @@ class PipelinePanel(QWidget):
             save_masters=self.masters_box.isChecked(),
         )
 
-    def background_settings(self) -> BackgroundSettings:
-        return BackgroundSettings(
-            model=self.bg_model_box.currentData(),
-            order=self.bg_order_spin.value(),
-            grid=self.bg_grid_spin.value(),
-            tolerance=self.bg_tolerance_spin.value(),
-            correction=self.bg_correction_box.currentData(),
-        )
-
     def output_folder(self) -> Path | None:
         text = self.folder_edit.text().strip()
         return Path(text) if text else None
@@ -516,7 +471,7 @@ class PipelinePanel(QWidget):
 
     def start(self) -> None:
         """Run the whole chain at once."""
-        if self.running:
+        if self.running or self._blocked:
             return
         inputs = self.inputs()
         if not inputs.lights:
@@ -538,30 +493,15 @@ class PipelinePanel(QWidget):
             + (f" (파일에서 불러옴: {', '.join(loaded)})" if loaded else ""),
         )
 
-    def run_step(self, step: str, source: Path | str | None = None) -> None:
-        """Run one step: bias | dark | flat (make a master), calibrate, register, stack or background.
-
-        `source` is only used by "background": the image to clean (default: the stack result if it exists).
-        """
-        if self.running:
+    def run_step(self, step: str) -> None:
+        """Run one step: bias | dark | flat (make a master), calibrate, register or stack."""
+        if self.running or self._blocked:
             return
         folder = self.output_folder()
         if folder is None:
             self._warn("저장할 폴더를 정하세요. (설정 · 출력 탭)")
             return
         settings = self.settings()
-        if step == "background":
-            image = Path(source) if source else self.output_path()
-            if not image.is_file():
-                self._warn("배경을 제거할 이미지가 없습니다.\n이미지를 연 상태에서 실행하거나, 먼저 합성을 실행하세요.")
-                return
-            output = folder / f"{image.stem}_bkg.fits"
-            targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if self.bg_save_model_box.isChecked() else [])
-            if not self._confirm_overwrite(targets):
-                return
-            job = TaskJob("background", (image, self.background_settings(), output, self.bg_save_model_box.isChecked()))
-            self._launch(job, dict(STEP_WEIGHTS[step]), f"시작: 배경 추출 — {image.name}")
-            return
         if step in KIND_LABELS:
             frames = self.lists[step].paths()
             if not frames:
@@ -640,8 +580,13 @@ class PipelinePanel(QWidget):
             self._job = None
         shutdown_workers()
 
+    def set_blocked(self, blocked: bool) -> None:
+        """Refuse to start anything while another panel is running a job."""
+        self._blocked = blocked
+        self.start_button.setEnabled(not self.running and not blocked)
+
     def _set_running(self, running: bool) -> None:
-        self.start_button.setEnabled(not running)
+        self.start_button.setEnabled(not running and not self._blocked)
         self.cancel_button.setEnabled(running)
         for widget in (self.classify_button, *self.lists.values()):
             widget.setEnabled(not running)
@@ -700,6 +645,7 @@ class PipelinePanel(QWidget):
             self._log(f"  {STAGE_LABELS[stage]}에서 밝기 이상으로 제외: {', '.join(names)}")
         self._log(f"  저장: {result.output}")
         self.resultReady.emit(str(result.output))
+        self.imageSaved.emit(str(result.output))
 
     def _on_step_done(self, result: StepResult) -> None:
         """Log a finished step and hand its output to the next one."""
@@ -713,3 +659,5 @@ class PipelinePanel(QWidget):
             self._log(f"  → 작업 프레임 {len(result.outputs)}장으로 교체했습니다")
         if result.open_path is not None:
             self.resultReady.emit(str(result.open_path))
+        if result.kind == "stack":
+            self.imageSaved.emit(str(result.open_path))
