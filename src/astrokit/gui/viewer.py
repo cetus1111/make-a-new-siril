@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.background_panel import BackgroundPanel
+from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.io import read_fits
@@ -275,11 +276,20 @@ class ViewerWindow(QMainWindow):
 
     def _build_background_menu(self) -> None:
         """The 배경 추출 menu works on the image library: results pile up there and any of them can be cleaned."""
-        self.background_panel = BackgroundPanel()
+        # the image library is its own panel, on the right beside the FITS header; the settings stay on the left
+        self.library_panel = LibraryPanel()
+        self.library_panel.openRequested.connect(self.open_path)
+        self.pipeline_panel.imageSaved.connect(self.library_panel.add_image)
+        self.library_dock = QDockWidget("라이브러리", self)
+        self.library_dock.setWidget(self.library_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.library_dock)
+        self.tabifyDockWidget(self.header_dock, self.library_dock)
+        self.header_dock.raise_()
+        self.view_menu.addAction(self.library_dock.toggleViewAction())
+
+        self.background_panel = BackgroundPanel(self.library_panel)
         self.background_panel.resultReady.connect(self.open_path)
-        self.background_panel.openRequested.connect(self.open_path)
         self.background_panel.runningChanged.connect(self._on_job_running)
-        self.pipeline_panel.imageSaved.connect(self.background_panel.add_image)
         self.background_dock = QDockWidget("배경 추출", self)
         self.background_dock.setWidget(self.background_panel)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.background_dock)
@@ -293,8 +303,8 @@ class ViewerWindow(QMainWindow):
         self.bg_add_action.setStatusTip("지금 뷰어에 열려 있는 이미지를 이미지 라이브러리에 넣습니다 (합성·배경 추출 결과는 자동으로 들어옵니다)")
         self.bg_add_action.triggered.connect(self._add_open_image)
         self.bg_show_action = QAction("라이브러리 보기", self)
-        self.bg_show_action.setStatusTip("이미지 라이브러리와 배경 추출 설정이 있는 패널을 앞으로 가져옵니다")
-        self.bg_show_action.triggered.connect(self._show_background_panel)
+        self.bg_show_action.setStatusTip("이미지 라이브러리 패널을 앞으로 가져옵니다")
+        self.bg_show_action.triggered.connect(self._show_library_panel)
         self.library_menu.addAction(self.bg_add_action)
         self.library_menu.addAction(self.bg_show_action)
 
@@ -309,6 +319,10 @@ class ViewerWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
 
+    def _show_library_panel(self) -> None:
+        self.library_dock.show()
+        self.library_dock.raise_()
+
     def _show_background_panel(self) -> None:
         self.background_dock.show()
         self.background_dock.raise_()
@@ -321,8 +335,8 @@ class ViewerWindow(QMainWindow):
         if self._path is None:
             self._info.setText("열려 있는 파일이 없습니다")
             return
-        self._show_background_panel()
-        self.background_panel.add_image(self._path)
+        self._show_library_panel()
+        self.library_panel.add_image(self._path)
 
     def _show_pipeline_panel(self) -> None:
         self.pipeline_dock.show()

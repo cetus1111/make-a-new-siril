@@ -1,31 +1,24 @@
-"""The background-extraction panel: a library of finished images and the settings to clean one of them.
+"""The background-extraction panel: the settings and the run button for the image selected in the library.
 
-Every finished image (stack results, earlier background extractions, files added by hand) goes into the
-library, which is remembered between sessions. The image selected there is the one that gets cleaned; the
-result is saved next to it as `<name>_bkg.fits`, added to the library and shown in the viewer, so it can be
-cleaned again or compared with its source.
+The result is saved next to the source as `<name>_bkg.fits`, added to the library (see `library_panel`) and
+shown in the viewer, so it can be cleaned again or compared with its source.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -36,22 +29,15 @@ from PySide6.QtWidgets import (
 )
 
 from astrokit.background import BackgroundSettings
+from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import TaskJob, prepare_worker
 from astrokit.pipeline import StepResult
 
-FITS_SUFFIXES = {".fits", ".fit", ".fts", ".fz"}
-FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
 MODELS = [("다항식", "polynomial"), ("RBF (국소 변화 추종)", "rbf")]
 CORRECTIONS = [("빼기 (빛 공해·달빛)", "subtract"), ("나누기 (비네팅)", "divide")]
 STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장"}
 STAGE_WEIGHTS = {"sample": 35, "fit": 10, "apply": 35, "save": 20}
-
-
-def default_store() -> Path:
-    """Where the library is remembered (ASTROKIT_DATA_DIR overrides the per-user application data folder)."""
-    base = os.environ.get("ASTROKIT_DATA_DIR") or (Path(os.environ.get("APPDATA") or Path.home()) / "Astrokit")
-    return Path(base) / "image_library.json"
 
 
 def output_for(source: Path) -> Path:
@@ -60,13 +46,11 @@ def output_for(source: Path) -> Path:
 
 class BackgroundPanel(QWidget):
     resultReady = Signal(str)  # the cleaned image, to be shown in the viewer
-    openRequested = Signal(str)  # a library entry was double-clicked
     runningChanged = Signal(bool)
-    libraryChanged = Signal()
 
-    def __init__(self, parent: QWidget | None = None, store: Path | None = None):
+    def __init__(self, library: LibraryPanel, parent: QWidget | None = None):
         super().__init__(parent)
-        self._store = default_store() if store is None else Path(store)
+        self.library = library
         self._job = None
         self._blocked = False
         self._weights = dict(STAGE_WEIGHTS)
@@ -76,28 +60,8 @@ class BackgroundPanel(QWidget):
         self._timer.setInterval(150)
         self._timer.timeout.connect(self._poll)
 
-        self.library = QListWidget()
-        self.library.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.library.setMinimumHeight(90)
-        self.library.itemDoubleClicked.connect(lambda item: self.openRequested.emit(item.data(Qt.ItemDataRole.UserRole)))
-        self.library.itemSelectionChanged.connect(self._on_selection)
-        self.add_button = QPushButton("추가…")
-        self.add_button.setToolTip("라이브러리에 이미지 파일을 직접 추가합니다. 합성 결과와 배경 추출 결과는 자동으로 들어옵니다")
-        self.add_button.clicked.connect(self._choose_files)
-        self.remove_button = QPushButton("목록에서 제거")
-        self.remove_button.setToolTip("라이브러리 목록에서만 뺍니다. 파일은 지우지 않습니다")
-        self.remove_button.clicked.connect(self.remove_selected)
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.add_button)
-        buttons.addWidget(self.remove_button)
-        self.library_box = QGroupBox()
-        box_layout = QVBoxLayout(self.library_box)
-        box_layout.addWidget(self.library)
-        box_layout.addLayout(buttons)
-        hint = QLabel("선택한 이미지가 배경 추출 대상입니다. 더블클릭하면 뷰어에 열립니다.")
-        hint.setWordWrap(True)
-        box_layout.addWidget(hint)
-
+        self.target_label = QLabel()
+        self.target_label.setWordWrap(True)
         self.run_button = QPushButton("선택한 이미지 배경 추출")
         self.run_button.clicked.connect(self.run)
         self.cancel_button = QPushButton("취소")
@@ -118,15 +82,14 @@ class BackgroundPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
-        layout.addWidget(self.library_box, 2)
+        layout.addWidget(self.target_label)
         layout.addWidget(self._build_settings())
         layout.addLayout(run_row)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         layout.addWidget(self.log, 1)
         block_wheel(self)
-        self._load()
-        self._refresh_title()
+        self.library.selectionChanged.connect(self._on_selection)
         self._sync_buttons()
 
     # -- settings -----------------------------------------------------------------------------------------
@@ -179,75 +142,16 @@ class BackgroundPanel(QWidget):
             correction=self.correction_box.currentData(),
         )
 
-    # -- the library --------------------------------------------------------------------------------------
+    # -- the library target -------------------------------------------------------------------------------
 
     @property
     def running(self) -> bool:
         return self._job is not None
 
-    def images(self) -> list[Path]:
-        return [Path(self.library.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.library.count())]
-
-    def selected_path(self) -> Path | None:
-        items = self.library.selectedItems()
-        return Path(items[0].data(Qt.ItemDataRole.UserRole)) if items else None
-
-    def add_image(self, path, select: bool = True) -> bool:
-        """Put an image into the library (once) and select it; returns False for files that are not FITS images."""
-        path = Path(path)
-        if path.suffix.lower() not in FITS_SUFFIXES:
-            return False
-        if path not in self.images():
-            self.library.addItem(path.name)
-            item = self.library.item(self.library.count() - 1)
-            item.setData(Qt.ItemDataRole.UserRole, str(path))
-            item.setToolTip(str(path))
-            self._library_changed()
-        if select:
-            self.library.setCurrentRow(self.images().index(path))
-        return True
-
-    def remove_selected(self) -> None:
-        for item in self.library.selectedItems():
-            self.library.takeItem(self.library.row(item))
-        self._library_changed()
-
-    def _choose_files(self) -> None:
-        start = str(self.selected_path().parent) if self.selected_path() else ""
-        names, _ = QFileDialog.getOpenFileNames(self, "배경을 제거할 이미지", start, FITS_FILTER)
-        for name in names:
-            self.add_image(name)
-
-    def _library_changed(self) -> None:
-        self._refresh_title()
-        self._save()
-        self._sync_buttons()
-        self.libraryChanged.emit()
-
-    def _refresh_title(self) -> None:
-        self.library_box.setTitle(f"이미지 라이브러리 ({self.library.count()})")
-
     def _on_selection(self) -> None:
         self._sync_buttons()
-        if self.selected_path() is not None and not self.running and not self._blocked:
+        if self.library.selected_path() is not None and not self.running and not self._blocked:
             prepare_worker()  # a run is likely next: have the worker process loaded and waiting
-
-    def _load(self) -> None:
-        try:
-            names = json.loads(self._store.read_text(encoding="utf-8")).get("images", [])
-        except (OSError, ValueError, AttributeError):
-            return
-        for name in names:
-            if isinstance(name, str) and Path(name).is_file():
-                self.add_image(name, select=False)
-
-    def _save(self) -> None:
-        try:
-            self._store.parent.mkdir(parents=True, exist_ok=True)
-            self._store.write_text(json.dumps({"images": [str(p) for p in self.images()]}, ensure_ascii=False, indent=1),
-                                   encoding="utf-8")
-        except OSError:
-            pass  # remembering the list is a convenience
 
     # -- running ------------------------------------------------------------------------------------------
 
@@ -257,10 +161,12 @@ class BackgroundPanel(QWidget):
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        self.run_button.setEnabled(not self.running and not self._blocked and self.selected_path() is not None)
+        target = self.library.selected_path()
+        self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
+        self.target_label.setToolTip(str(target) if target else "")
+        self.run_button.setEnabled(not self.running and not self._blocked and target is not None)
         self.cancel_button.setEnabled(self.running)
-        for widget in (self.library, self.add_button, self.remove_button):
-            widget.setEnabled(not self.running)
+        self.library.set_locked(self.running)
 
     def _warn(self, text: str) -> None:
         QMessageBox.warning(self, "시작할 수 없음", text)
@@ -269,13 +175,13 @@ class BackgroundPanel(QWidget):
         """Clean the selected library image."""
         if self.running or self._blocked:
             return
-        source = self.selected_path()
+        source = self.library.selected_path()
         if source is None:
             self._warn("라이브러리에서 배경을 제거할 이미지를 고르세요.\n합성 결과는 자동으로 들어오고, 다른 파일은 '추가…'로 넣을 수 있습니다.")
             return
         if not source.is_file():
             self._warn(f"{source.name} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
-            self.remove_selected()
+            self.library.remove_selected()
             return
         output = output_for(source)
         save_model = self.save_model_box.isChecked()
@@ -354,7 +260,7 @@ class BackgroundPanel(QWidget):
         self.progress.setValue(1000)
         for line in result.lines:
             self._log(line)
-        self.add_image(result.outputs[0])  # the library keeps the result, ready to be cleaned again
+        self.library.add_image(result.outputs[0])  # the library keeps the result, ready to be cleaned again
         self._log("  → 라이브러리에 추가했습니다")
         if result.open_path is not None:
             self.resultReady.emit(str(result.open_path))

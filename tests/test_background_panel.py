@@ -1,4 +1,3 @@
-import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -10,7 +9,8 @@ from test_pipeline_panel import silence, touch  # noqa: E402
 
 import astrokit.gui.background_panel as panel_module  # noqa: E402
 from astrokit.background import BackgroundSettings  # noqa: E402
-from astrokit.gui.background_panel import BackgroundPanel, default_store, output_for  # noqa: E402
+from astrokit.gui.background_panel import BackgroundPanel, output_for  # noqa: E402
+from astrokit.gui.library_panel import LibraryPanel  # noqa: E402
 from astrokit.gui.viewer import ViewerWindow  # noqa: E402
 from astrokit.io import write_fits  # noqa: E402
 from astrokit.pipeline import StepResult  # noqa: E402
@@ -52,53 +52,28 @@ def fake_tasks(monkeypatch):
 
 
 def make_panel(tmp_path):
-    return BackgroundPanel(store=tmp_path / "library.json")
+    return BackgroundPanel(LibraryPanel(store=tmp_path / "library.json"))
 
 
-def test_results_go_into_the_library_once_and_the_new_one_is_selected(qapp, tmp_path):
+def test_the_target_follows_the_library_selection(qapp, tmp_path):
     panel = make_panel(tmp_path)
+    assert "고르세요" in panel.target_label.text() and not panel.run_button.isEnabled()
     first, second = touch(tmp_path / "out", "stack.fits", "other.fits")
-    assert panel.add_image(first) and panel.add_image(second) and panel.add_image(first)
-    assert panel.images() == [first, second]
-    assert panel.selected_path() == first and "(2)" in panel.library_box.title()
-    assert not panel.add_image(tmp_path / "notes.txt") and len(panel.images()) == 2
-    assert panel.run_button.isEnabled()
-
-
-def test_the_library_is_remembered_between_sessions_and_forgets_missing_files(qapp, tmp_path):
-    store = tmp_path / "library.json"
-    kept, gone = touch(tmp_path / "out", "a.fits", "b.fits")
-    panel = BackgroundPanel(store=store)
-    panel.add_image(kept)
-    panel.add_image(gone)
-    assert json.loads(store.read_text(encoding="utf-8"))["images"] == [str(kept), str(gone)]
-    gone.unlink()
-    again = BackgroundPanel(store=store)
-    assert again.images() == [kept] and again.selected_path() is None and not again.run_button.isEnabled()
-    store.write_text("not json", encoding="utf-8")
-    assert BackgroundPanel(store=store).images() == []  # a damaged file never stops the panel from opening
-    again.remove_selected()  # nothing selected: nothing happens
-    assert again.images() == [kept]
-
-
-def test_removing_an_entry_only_forgets_it(qapp, tmp_path):
-    panel = make_panel(tmp_path)
-    image = touch(tmp_path / "out", "stack.fits")[0]
-    panel.add_image(image)
-    panel.remove_selected()
-    assert panel.images() == [] and image.exists() and not panel.run_button.isEnabled()
-    assert json.loads((tmp_path / "library.json").read_text(encoding="utf-8"))["images"] == []
-
-
-def test_the_default_store_is_a_per_user_file_that_tests_redirect(qapp):
-    assert default_store().name == "image_library.json" and "astrokit_test_data_" in str(default_store())
+    panel.library.add_image(first)
+    assert panel.target_label.text() == "대상: stack.fits" and panel.run_button.isEnabled()
+    panel.library.add_image(second)
+    assert panel.target_label.text() == "대상: other.fits"
+    panel.library.remove_selected()  # the list then selects the neighbour
+    assert panel.target_label.text() == "대상: stack.fits"
+    panel.library.remove_selected()
+    assert not panel.run_button.isEnabled() and "고르세요" in panel.target_label.text()
 
 
 def test_running_cleans_the_selected_image_with_the_panel_settings(qapp, tmp_path, monkeypatch, fake_tasks):
     calls = silence(monkeypatch)
     panel = make_panel(tmp_path)
     image = touch(tmp_path / "out", "stack.fits")[0]
-    panel.add_image(image)
+    panel.library.add_image(image)
     panel.model_box.setCurrentIndex(panel.model_box.findData("rbf"))
     assert not panel.order_spin.isEnabled()  # the order only means something for polynomials
     panel.model_box.setCurrentIndex(panel.model_box.findData("polynomial"))
@@ -116,7 +91,7 @@ def test_running_cleans_the_selected_image_with_the_panel_settings(qapp, tmp_pat
     settings = BackgroundSettings(model="polynomial", order=2, grid=9, tolerance=2.0, correction="divide")
     assert job.task == "background" and job.args == (image, settings, output, True) and job.started
     assert panel.running and states == [True] and not panel.run_button.isEnabled() and panel.cancel_button.isEnabled()
-    assert not panel.library.isEnabled() and "시작: 배경 추출 — stack.fits" in panel.log.toPlainText()
+    assert not panel.library.list.isEnabled() and "시작: 배경 추출 — stack.fits" in panel.log.toPlainText()
 
     job.script = [("progress", "fit", 1, 2, "배경 곡면 계산")]
     panel._poll()
@@ -125,9 +100,9 @@ def test_running_cleans_the_selected_image_with_the_panel_settings(qapp, tmp_pat
     touch(tmp_path / "out", "stack_bkg.fits")
     panel._poll()
     assert not panel.running and states == [True, False] and opened == [str(output)]
-    assert panel.images() == [image, output] and panel.selected_path() == output  # ready to be cleaned again
+    assert panel.library.images() == [image, output] and panel.library.selected_path() == output  # ready to be cleaned again
     assert "✔ 배경 추출" in panel.log.toPlainText() and panel.progress.value() == 1000 and not calls["critical"]
-    assert panel.run_button.isEnabled() and panel.library.isEnabled()
+    assert panel.run_button.isEnabled() and panel.library.list.isEnabled()
 
 
 def test_a_result_can_be_cleaned_again_and_names_do_not_collide_with_the_source(qapp, tmp_path):
@@ -142,17 +117,17 @@ def test_running_without_a_selection_or_with_a_vanished_file_explains_itself(qap
     panel.run()
     assert "이미지를 고르세요" in calls["warning"][-1] and not fake_tasks.instances
     image = touch(tmp_path / "out", "stack.fits")[0]
-    panel.add_image(image)
+    panel.library.add_image(image)
     image.unlink()
     panel.run()
-    assert "찾을 수 없습니다" in calls["warning"][-1] and panel.images() == [] and not fake_tasks.instances
+    assert "찾을 수 없습니다" in calls["warning"][-1] and panel.library.images() == [] and not fake_tasks.instances
 
 
 def test_existing_output_is_only_overwritten_after_asking(qapp, tmp_path, monkeypatch, fake_tasks):
     silence(monkeypatch)
     panel = make_panel(tmp_path)
     image = touch(tmp_path / "out", "stack.fits", "stack_bkg.fits")[0]
-    panel.add_image(image)
+    panel.library.add_image(image)
     asked = []
     monkeypatch.setattr(QMessageBox, "question",
                         lambda parent, title, text, *a: (asked.append(text), QMessageBox.StandardButton.No)[1])
@@ -166,7 +141,7 @@ def test_existing_output_is_only_overwritten_after_asking(qapp, tmp_path, monkey
 def test_cancel_errors_and_blocking(qapp, tmp_path, monkeypatch, fake_tasks):
     calls = silence(monkeypatch)
     panel = make_panel(tmp_path)
-    panel.add_image(touch(tmp_path / "out", "stack.fits")[0])
+    panel.library.add_image(touch(tmp_path / "out", "stack.fits")[0])
     panel.set_blocked(True)
     assert not panel.run_button.isEnabled()
     panel.run()
@@ -178,7 +153,7 @@ def test_cancel_errors_and_blocking(qapp, tmp_path, monkeypatch, fake_tasks):
     assert job.cancelled and "취소하는 중" in panel.status.text()
     job.script = [("cancelled",)]
     panel._poll()
-    assert not panel.running and panel.status.text() == "취소됨" and len(panel.images()) == 1
+    assert not panel.running and panel.status.text() == "취소됨" and len(panel.library.images()) == 1
     panel.run()
     fake_tasks.instances[-1].script = [("error", "ValueError: x", "trace")]
     panel._poll()
@@ -192,11 +167,11 @@ def test_a_worker_is_prepared_when_an_image_is_selected_not_while_running(qapp, 
     silence(monkeypatch)
     panel = make_panel(tmp_path)
     assert no_prewarm == []
-    panel.add_image(touch(tmp_path / "out", "stack.fits")[0])
+    panel.library.add_image(touch(tmp_path / "out", "stack.fits")[0])
     assert no_prewarm == ["prepare"]
     no_prewarm.clear()
     panel.run()
-    panel.add_image(touch(tmp_path / "out", "other.fits")[0])
+    panel.library.add_image(touch(tmp_path / "out", "other.fits")[0])
     assert no_prewarm == []
     fake_tasks.instances[0].script = [("cancelled",)]
     panel._poll()
@@ -210,37 +185,47 @@ def test_the_library_and_background_menus_follow_the_calibration_menu(qapp):
     assert [a.text() for a in library.actions()] == ["라이브러리에 저장", "라이브러리 보기"]
     assert [a.text() for a in background.actions() if not a.isSeparator()] == ["선택한 이미지 배경 추출", "작업 취소"]
     assert all(a.statusTip() for m in (library, background) for a in m.actions() if not a.isSeparator() and a.text() != "작업 취소")
-    assert window.background_dock.widget() is window.background_panel
-    assert window.background_dock.toggleViewAction() in window.view_menu.actions()
-    window.background_dock.hide()
-    window.bg_show_action.trigger()  # shows the dock that holds the library
-    assert not window.background_dock.isHidden()
-    # the background settings left the 보정 panel
-    assert not hasattr(window.pipeline_panel, "bg_model_box")
+    # the library and the background settings are separate panels, each with its own dock and View-menu toggle
+    assert window.library_dock.widget() is window.library_panel and window.background_dock.widget() is window.background_panel
+    assert window.library_dock is not window.background_dock and window.background_panel.library is window.library_panel
+    for dock in (window.library_dock, window.background_dock):
+        assert dock.toggleViewAction() in window.view_menu.actions()
+    window.library_dock.hide()
+    window.bg_show_action.trigger()  # 라이브러리 보기 brings up the library, not the settings
+    assert not window.library_dock.isHidden()
+    # the library sits on the right, the settings on the left beside the 보정 panel
+    from PySide6.QtCore import Qt
+
+    assert window.dockWidgetArea(window.library_dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert window.dockWidgetArea(window.background_dock) == Qt.DockWidgetArea.LeftDockWidgetArea
+    assert not hasattr(window.background_panel, "add_button") and not hasattr(window.pipeline_panel, "bg_model_box")
 
 
 def test_finished_stacks_arrive_in_the_library_and_the_open_image_can_be_added(qapp, tmp_path, monkeypatch):
     silence(monkeypatch)
     window = ViewerWindow()
+    library = window.library_panel
     stack = tmp_path / "stack.fits"
     write_fits(stack, np.zeros((8, 8), np.float32))
     window.pipeline_panel.imageSaved.emit(str(stack))
-    assert window.background_panel.images() == [stack] and window.background_panel.selected_path() == stack
+    assert library.images() == [stack] and library.selected_path() == stack
+    assert window.background_panel.target_label.text() == "대상: stack.fits"
 
     window.pipeline_panel._on_step_done(StepResult("master:dark", [tmp_path / "m.fits"], tmp_path / "m.fits", []))
     window.pipeline_panel._on_step_done(StepResult("register", [tmp_path / "r.fits"], tmp_path / "r.fits", []))
-    assert window.background_panel.images() == [stack]  # only finished images, not masters or aligned frames
+    assert library.images() == [stack]  # only finished images, not masters or aligned frames
     window.pipeline_panel._on_step_done(StepResult("stack", [stack], stack, ["✔ 합성"]))
-    assert window.background_panel.images() == [stack]  # the same file is not listed twice
+    assert library.images() == [stack]  # the same file is not listed twice
 
     other = tmp_path / "other.fits"
     write_fits(other, np.zeros((8, 8), np.float32))
     window.bg_add_action.trigger()  # nothing open yet
-    assert window.background_panel.images() == [stack]
+    assert library.images() == [stack]
     assert window.open_path(other)
+    window.library_dock.hide()
     window.bg_add_action.trigger()
-    assert window.background_panel.images() == [stack, other] and window.background_panel.selected_path() == other
-    window.background_panel.library.itemDoubleClicked.emit(window.background_panel.library.item(0))
+    assert library.images() == [stack, other] and library.selected_path() == other and not window.library_dock.isHidden()
+    library.list.itemDoubleClicked.emit(library.list.item(0))
     assert window._path == stack  # double-clicking a library entry shows it
 
 
@@ -248,7 +233,7 @@ def test_only_one_job_runs_at_a_time(qapp, tmp_path, monkeypatch):
     silence(monkeypatch)
     window = ViewerWindow()
     bg, pipeline = window.background_panel, window.pipeline_panel
-    bg.add_image(touch(tmp_path / "out", "stack.fits")[0])
+    window.library_panel.add_image(touch(tmp_path / "out", "stack.fits")[0])
     monkeypatch.setattr(panel_module, "TaskJob", FakeTask)
     FakeTask.instances = []
     bg.run()
@@ -275,7 +260,7 @@ def test_the_real_task_cleans_an_image_from_the_library_end_to_end(qapp, tmp_pat
     panel = make_panel(tmp_path)
     opened = []
     panel.resultReady.connect(opened.append)
-    panel.add_image(source)
+    panel.library.add_image(source)
     panel.run()
     deadline = time.monotonic() + 120
     while panel.running and time.monotonic() < deadline:
@@ -284,5 +269,5 @@ def test_the_real_task_cleans_an_image_from_the_library_end_to_end(qapp, tmp_pat
         time.sleep(0.05)
     output = tmp_path / "stack_bkg.fits"
     assert not panel.running and output.exists() and opened == [str(output)]
-    assert panel.images() == [source, output]
+    assert panel.library.images() == [source, output]
     panel.shutdown()
