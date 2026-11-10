@@ -15,19 +15,19 @@ import time
 import traceback
 from pathlib import Path
 
-from astrokit.pipeline import Cancelled, PipelineInputs, PipelineSettings, run_pipeline
+from astrokit.pipeline import TASKS, Cancelled, PipelineInputs, PipelineSettings
 
 _context = mp.get_context("spawn")
 KILL_AFTER_SECONDS = 15.0
 _FINAL = ("done", "cancelled", "error")
 
 
-def _run(events, cancel, inputs: PipelineInputs, settings: PipelineSettings, output: Path) -> None:
+def _run(events, cancel, task: str, args: tuple) -> None:
     def report(stage: str, done: int, total: int, message: str = "") -> None:
         events.put(("progress", stage, done, total, message))
 
     try:
-        result = run_pipeline(inputs, settings, output, progress=report, should_cancel=cancel.is_set)
+        result = TASKS[task](*args, progress=report, should_cancel=cancel.is_set)
     except Cancelled:
         events.put(("cancelled",))
     except BaseException as error:  # the parent needs to hear about every failure
@@ -36,12 +36,15 @@ def _run(events, cancel, inputs: PipelineInputs, settings: PipelineSettings, out
         events.put(("done", result))
 
 
-class PipelineJob:
-    def __init__(self, inputs: PipelineInputs, settings: PipelineSettings, output: str | Path):
+class TaskJob:
+    """Run one of `astrokit.pipeline.TASKS` ("pipeline", "master", "calibrate", "register", "stack") with `args`."""
+
+    def __init__(self, task: str, args: tuple):
+        if task not in TASKS:
+            raise ValueError(f"unknown task {task!r}; choose from {tuple(TASKS)}")
         self._events = _context.Queue()
         self._cancel = _context.Event()
-        self._process = _context.Process(
-            target=_run, args=(self._events, self._cancel, inputs, settings, Path(output)), daemon=True)
+        self._process = _context.Process(target=_run, args=(self._events, self._cancel, task, args), daemon=True)
         self._cancelled_at: float | None = None
         self._final = False
 
@@ -92,3 +95,10 @@ class PipelineJob:
         if self._process.is_alive():
             self._process.terminate()
         self._final = True
+
+
+class PipelineJob(TaskJob):
+    """The whole chain at once (`run_pipeline`)."""
+
+    def __init__(self, inputs: PipelineInputs, settings: PipelineSettings, output: str | Path):
+        super().__init__("pipeline", (inputs, settings, Path(output)))

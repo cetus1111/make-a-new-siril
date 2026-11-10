@@ -231,6 +231,60 @@ class ViewerWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.pipeline_dock)
         self.view_menu.addAction(self.pipeline_dock.toggleViewAction())
         self.resizeDocks([self.pipeline_dock], [390], Qt.Orientation.Horizontal)
+        self._build_calibration_menu()
+
+    def _build_calibration_menu(self) -> None:
+        """The 보정 menu runs the steps one at a time, like Siril, with the all-at-once run at the end."""
+        menu = self.menuBar().addMenu("보정")
+        entries = [
+            ("bias", "마스터 바이어스 만들기", "바이어스 목록의 프레임을 합성해 master_bias.fits로 저장합니다"),
+            ("dark", "마스터 다크 만들기", "다크 목록의 프레임을 합성해 master_dark.fits로 저장합니다"),
+            ("flat", "마스터 플랫 만들기", "플랫 목록의 프레임을 합성해 master_flat.fits로 저장합니다 (마스터 바이어스가 지정돼 있으면 뺍니다)"),
+            None,
+            ("calibrate", "라이트 보정", "라이트에서 마스터 다크(또는 바이어스)를 빼고 마스터 플랫으로 나눠 calibrated 폴더에 저장하고 작업 프레임으로 넘깁니다"),
+            ("register", "정렬", "작업 프레임(비어 있으면 라이트)을 별 기준으로 정렬해 registered 폴더에 저장하고 작업 프레임으로 넘깁니다"),
+            ("stack", "합성", "작업 프레임(정렬된 프레임)을 합성해 결과 파일로 저장합니다"),
+        ]
+        self.step_actions: dict[str, QAction] = {}
+        for entry in entries:
+            if entry is None:
+                menu.addSeparator()
+                continue
+            step, text, tip = entry
+            action = QAction(text, self)
+            action.setStatusTip(tip)
+            action.setToolTip(tip)
+            action.triggered.connect(lambda _checked=False, s=step: self._run_step(s))
+            menu.addAction(action)
+            self.step_actions[step] = action
+        menu.addSeparator()
+        self.all_action = QAction("한 번에 실행…", self)
+        self.all_action.setStatusTip("마스터 만들기 → 보정·정렬·합성 → 저장을 중간 파일 없이 한 번에 실행합니다")
+        self.all_action.triggered.connect(self._run_all)
+        self.cancel_action = QAction("작업 취소", self)
+        self.cancel_action.setEnabled(False)
+        self.cancel_action.triggered.connect(self.pipeline_panel.cancel)
+        menu.addAction(self.all_action)
+        menu.addSeparator()
+        menu.addAction(self.cancel_action)
+        self.pipeline_panel.runningChanged.connect(self._on_job_running)
+
+    def _show_pipeline_panel(self) -> None:
+        self.pipeline_dock.show()
+        self.pipeline_dock.raise_()
+
+    def _run_step(self, step: str) -> None:
+        self._show_pipeline_panel()
+        self.pipeline_panel.run_step(step)
+
+    def _run_all(self) -> None:
+        self._show_pipeline_panel()
+        self.pipeline_panel.start()
+
+    def _on_job_running(self, running: bool) -> None:
+        for action in (*self.step_actions.values(), self.all_action):
+            action.setEnabled(not running)
+        self.cancel_action.setEnabled(running)
 
     def _build_status(self) -> None:
         self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")

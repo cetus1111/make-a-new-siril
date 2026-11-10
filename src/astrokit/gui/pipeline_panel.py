@@ -1,4 +1,9 @@
-"""Panel for calibration, registration and stacking: file lists, settings, progress and log."""
+"""Panel for calibration, registration and stacking: file lists, settings, progress and log.
+
+The "보정" menu of the window runs the steps one at a time (`run_step`) or the whole chain (`start`).
+Steps hand their results on like Siril's sequences: a created master fills its master-frame field, and
+calibrated or registered frames replace the contents of the work-frames list that the next step reads.
+"""
 
 from __future__ import annotations
 
@@ -31,18 +36,31 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from astrokit.jobs import PipelineJob
-from astrokit.pipeline import PipelineInputs, PipelineResult, PipelineSettings, planned_stages
+from astrokit.jobs import PipelineJob, TaskJob
+from astrokit.pipeline import (
+    KIND_LABELS,
+    METHOD_LABELS,
+    PipelineInputs,
+    PipelineResult,
+    PipelineSettings,
+    StepResult,
+    planned_stages,
+)
 
 FITS_SUFFIXES = {".fits", ".fit", ".fts", ".fz"}
 FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
 KIND_TITLES = {"light": "라이트", "dark": "다크", "flat": "플랫", "bias": "바이어스"}
+LIST_TITLES = {**KIND_TITLES, "sequence": "작업 프레임"}
 METHODS = [("시그마 클리핑", "sigma"), ("윈저라이즈드 시그마", "winsorized"), ("평균", "mean"), ("중앙값", "median")]
 MODELS = [("이동만", "shift"), ("이동 + 회전 + 배율 (닮음)", "similarity"), ("어파인", "affine"), ("호모그래피", "homography")]
 INTERPOLATIONS = [("란초스 (고품질)", "lanczos"), ("3차", "cubic"), ("선형", "linear")]
-STAGE_LABELS = {"bias": "마스터 바이어스", "dark": "마스터 다크", "flat": "마스터 플랫",
-                "analyze": "별 검출·정렬 계산", "stack": "합성", "save": "저장"}
+STAGE_LABELS = {"bias": "마스터 바이어스", "dark": "마스터 다크", "flat": "마스터 플랫", "calibrate": "라이트 보정",
+                "analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장", "stack": "합성", "save": "저장"}
 STAGE_WEIGHTS = {"bias": 5, "dark": 10, "flat": 10, "analyze": 35, "stack": 35, "save": 5}
+STEP_WEIGHTS = {
+    "bias": {"bias": 100}, "dark": {"dark": 100}, "flat": {"flat": 100}, "calibrate": {"calibrate": 100},
+    "register": {"analyze": 35, "register": 65}, "stack": {"analyze": 10, "stack": 85, "save": 5},
+}
 _NOT_FRAMES = ("master", "pp_", "r_")
 
 
@@ -103,7 +121,7 @@ class FileList(QGroupBox):
     def __init__(self, kind: str):
         super().__init__()
         self.kind = kind
-        self._title = KIND_TITLES[kind]
+        self._title = LIST_TITLES[kind]
         self.list = _DropList()
         self.list.filesDropped.connect(self.add_paths)
         self.add_button = QPushButton("추가…")
@@ -141,6 +159,12 @@ class FileList(QGroupBox):
             self.changed.emit()
         return added
 
+    def replace_paths(self, paths) -> None:
+        self.list.clear()
+        self.add_paths(paths)
+        self._refresh_title()
+        self.changed.emit()
+
     def remove_selected(self) -> None:
         for item in self.list.selectedItems():
             self.list.takeItem(self.list.row(item))
@@ -171,18 +195,22 @@ class PipelinePanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self._job: PipelineJob | None = None
+        self._job = None
         self._output: Path | None = None
         self._auto_folder = ""
         self._stages: list[str] = []
+        self._weights: dict[str, float] = {}
         self._stage = ""
         self._started = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(150)
         self._timer.timeout.connect(self._poll)
 
-        self.lists = {kind: FileList(kind) for kind in KIND_TITLES}
-        self.lists["light"].changed.connect(self._suggest_output_folder)
+        self.lists = {kind: FileList(kind) for kind in LIST_TITLES}
+        for kind in KIND_TITLES:
+            self.lists[kind].changed.connect(self._suggest_output_folder)
+        self.lists["sequence"].setToolTip(
+            "정렬·합성 단계가 읽는 목록입니다. 라이트 보정과 정렬이 끝나면 결과 파일로 자동 교체되고, 직접 추가해도 됩니다.")
         self.classify_button = QPushButton("폴더에서 자동 분류…")
         self.classify_button.setToolTip("파일 이름의 Light / Dark / Flat / Bias로 나눠 각 목록에 넣습니다 (master·stack 파일은 제외)")
         self.classify_button.clicked.connect(self._classify_folder)
@@ -190,10 +218,11 @@ class PipelinePanel(QWidget):
         files_page = QWidget()
         files_layout = QVBoxLayout(files_page)
         files_layout.addWidget(self.classify_button)
-        for kind in KIND_TITLES:
+        for kind in ("sequence", *KIND_TITLES):  # the work frames come first: every step hands its result to them
             files_layout.addWidget(self.lists[kind])
         settings_page = QWidget()
         settings_layout = QVBoxLayout(settings_page)
+        settings_layout.addWidget(self._build_masters())
         settings_layout.addWidget(self._build_settings())
         settings_layout.addWidget(self._build_output())
         settings_layout.addStretch(1)
@@ -201,7 +230,8 @@ class PipelinePanel(QWidget):
         self.tabs.addTab(self._scrolling(files_page), "파일")
         self.tabs.addTab(self._scrolling(settings_page), "설정 · 출력")
 
-        self.start_button = QPushButton("시작")
+        self.start_button = QPushButton("한 번에 실행")
+        self.start_button.setToolTip("마스터 만들기 → 보정·정렬·합성 → 저장을 중간 파일 없이 한 번에 실행합니다")
         self.start_button.clicked.connect(self.start)
         self.cancel_button = QPushButton("취소")
         self.cancel_button.setEnabled(False)
@@ -228,6 +258,25 @@ class PipelinePanel(QWidget):
         layout.addWidget(self.status)
         layout.addWidget(self.log)
 
+    def _build_masters(self) -> QGroupBox:
+        box = QGroupBox("마스터 프레임")
+        box.setToolTip("마스터 만들기 단계가 끝나면 자동으로 채워집니다. 라이트 보정에 쓰이고, "
+                       "한 번에 실행에서는 해당 프레임 목록이 비어 있을 때 이 파일을 불러옵니다. 비워 두면 사용하지 않습니다.")
+        form = QFormLayout(box)
+        self.master_edits: dict[str, QLineEdit] = {}
+        for kind, label in KIND_LABELS.items():
+            edit = QLineEdit()
+            edit.setPlaceholderText("없음")
+            browse = QPushButton("…")
+            browse.setFixedWidth(32)
+            browse.clicked.connect(lambda _checked=False, k=kind: self._choose_master(k))
+            row = QHBoxLayout()
+            row.addWidget(edit, 1)
+            row.addWidget(browse)
+            form.addRow(label.replace("마스터 ", ""), row)
+            self.master_edits[kind] = edit
+        return box
+
     def _build_settings(self) -> QGroupBox:
         box = QGroupBox("설정")
         form = QFormLayout(box)
@@ -249,7 +298,7 @@ class PipelinePanel(QWidget):
         self.reference_spin = QSpinBox()
         self.reference_spin.setRange(0, 9999)
         self.reference_spin.setSpecialValueText("자동 (가운데)")
-        self.reference_spin.setToolTip("정렬의 기준이 될 라이트 프레임 번호 (목록 순서, 1부터)")
+        self.reference_spin.setToolTip("정렬의 기준이 될 프레임 번호 (목록 순서, 1부터)")
         form.addRow("합성 방법", self.method_box)
         form.addRow("시그마", sigma_row)
         form.addRow("", self.auto_box)
@@ -271,7 +320,7 @@ class PipelinePanel(QWidget):
         row.addWidget(self.folder_edit, 1)
         row.addWidget(browse)
         self.name_edit = QLineEdit("stack.fits")
-        self.masters_box = QCheckBox("마스터 프레임도 저장")
+        self.masters_box = QCheckBox("한 번에 실행할 때 마스터 프레임도 저장")
         self.masters_box.setChecked(True)
         layout.addLayout(row)
         layout.addWidget(self.name_edit)
@@ -312,9 +361,20 @@ class PipelinePanel(QWidget):
     def add_files(self, kind: str, paths) -> int:
         return self.lists[kind].add_paths(paths)
 
+    def master_path(self, kind: str) -> Path | None:
+        text = self.master_edits[kind].text().strip()
+        return Path(text) if text else None
+
+    def set_master(self, kind: str, path) -> None:
+        self.master_edits[kind].setText(str(path))
+
     def inputs(self) -> PipelineInputs:
-        return PipelineInputs(lights=self.lists["light"].paths(), darks=self.lists["dark"].paths(),
-                              flats=self.lists["flat"].paths(), biases=self.lists["bias"].paths())
+        return PipelineInputs(
+            lights=self.lists["light"].paths(), darks=self.lists["dark"].paths(),
+            flats=self.lists["flat"].paths(), biases=self.lists["bias"].paths(),
+            master_bias=self.master_path("bias"), master_dark=self.master_path("dark"),
+            master_flat=self.master_path("flat"),
+        )
 
     def settings(self) -> PipelineSettings:
         return PipelineSettings(
@@ -329,6 +389,10 @@ class PipelinePanel(QWidget):
             save_masters=self.masters_box.isChecked(),
         )
 
+    def output_folder(self) -> Path | None:
+        text = self.folder_edit.text().strip()
+        return Path(text) if text else None
+
     def output_path(self) -> Path:
         name = self.name_edit.text().strip() or "stack.fits"
         if Path(name).suffix.lower() not in FITS_SUFFIXES:
@@ -336,15 +400,24 @@ class PipelinePanel(QWidget):
         return Path(self.folder_edit.text().strip()) / name
 
     def _suggest_output_folder(self) -> None:
-        lights = self.lists["light"].paths()
-        if lights and self.folder_edit.text().strip() in ("", self._auto_folder):
-            self._auto_folder = str(lights[0].parent / "astrokit_output")
-            self.folder_edit.setText(self._auto_folder)
+        if self.folder_edit.text().strip() not in ("", self._auto_folder):
+            return
+        for kind in ("light", "dark", "flat", "bias"):
+            paths = self.lists[kind].paths()
+            if paths:
+                self._auto_folder = str(paths[0].parent / "astrokit_output")
+                self.folder_edit.setText(self._auto_folder)
+                return
 
     def _choose_output_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.folder_edit.text())
         if folder:
             self.folder_edit.setText(folder)
+
+    def _choose_master(self, kind: str) -> None:
+        name, _ = QFileDialog.getOpenFileName(self, f"{KIND_LABELS[kind]} 파일 선택", self.master_edits[kind].text(), FITS_FILTER)
+        if name:
+            self.set_master(kind, name)
 
     def _classify_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Light/Dark/Flat/Bias 파일이 있는 폴더")
@@ -354,48 +427,126 @@ class PipelinePanel(QWidget):
 
     def classify_paths(self, paths) -> dict[str, int]:
         """Sort frames into the four lists by file name; returns how many went into each."""
-        counts = {kind: 0 for kind in KIND_TITLES}
-        for kind in KIND_TITLES:
-            counts[kind] = self.lists[kind].add_paths([p for p in paths if classify(p) == kind])
-        return counts
+        return {kind: self.lists[kind].add_paths([p for p in paths if classify(p) == kind]) for kind in KIND_TITLES}
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)
 
+    def _warn(self, text: str) -> None:
+        QMessageBox.warning(self, "시작할 수 없음", text)
+
+    def _confirm_mono(self, frame: Path) -> bool:
+        try:
+            bayer = fits.getheader(frame).get("BAYERPAT")
+        except Exception:
+            bayer = None
+        if not bayer:
+            return True
+        return QMessageBox.question(
+            self, "컬러(Bayer) 프레임",
+            f"{frame.name}에 BAYERPAT={bayer} 헤더가 있어 컬러 카메라 원본으로 보입니다.\n"
+            "이 버전은 모노 전용이라 모자이크 패턴이 있는 채로 처리되어 결과가 흐려질 수 있습니다.\n\n계속할까요?",
+        ) == QMessageBox.StandardButton.Yes
+
+    def _confirm_overwrite(self, targets: list[Path]) -> bool:
+        existing = [p for p in targets if p.exists()]
+        if not existing:
+            return True
+        what = existing[0].name if len(existing) == 1 else f"{existing[0].name} 외 {len(existing) - 1}개 파일"
+        return QMessageBox.question(self, "덮어쓰기", f"{what}이(가) 이미 있습니다. 덮어쓸까요?") == QMessageBox.StandardButton.Yes
+
     def start(self) -> None:
+        """Run the whole chain at once."""
         if self.running:
             return
         inputs = self.inputs()
         if not inputs.lights:
-            QMessageBox.warning(self, "시작할 수 없음", "라이트 프레임을 추가하세요.")
+            self._warn("라이트 프레임을 추가하세요.")
             return
-        if not self.folder_edit.text().strip():
-            QMessageBox.warning(self, "시작할 수 없음", "저장할 폴더를 정하세요.")
+        if self.output_folder() is None:
+            self._warn("저장할 폴더를 정하세요.")
             return
         output = self.output_path()
-        try:
-            bayer = fits.getheader(inputs.lights[0]).get("BAYERPAT")
-        except Exception:
-            bayer = None
-        if bayer and QMessageBox.question(
-            self, "컬러(Bayer) 프레임",
-            f"첫 라이트에 BAYERPAT={bayer} 헤더가 있어 컬러 카메라 원본으로 보입니다.\n"
-            "이 버전은 모노 전용이라 모자이크 패턴이 있는 채로 처리되어 결과가 흐려질 수 있습니다.\n\n계속할까요?",
-        ) != QMessageBox.StandardButton.Yes:
+        if not self._confirm_mono(inputs.lights[0]) or not self._confirm_overwrite([output]):
             return
-        if output.exists() and QMessageBox.question(
-            self, "덮어쓰기", f"{output.name} 파일이 이미 있습니다. 덮어쓸까요?",
-        ) != QMessageBox.StandardButton.Yes:
-            return
-
         self._output = output
-        self._stages = planned_stages(inputs)
+        frames_of = {"bias": inputs.biases, "dark": inputs.darks, "flat": inputs.flats}
+        loaded = [KIND_LABELS[k] for k, frames in frames_of.items() if not frames and getattr(inputs, f"master_{k}")]
+        self._launch(
+            PipelineJob(inputs, self.settings(), output),
+            {s: STAGE_WEIGHTS[s] for s in planned_stages(inputs)},
+            f"시작: 라이트 {len(inputs.lights)}장, 다크 {len(inputs.darks)}, 플랫 {len(inputs.flats)}, 바이어스 {len(inputs.biases)}"
+            + (f" (파일에서 불러옴: {', '.join(loaded)})" if loaded else ""),
+        )
+
+    def run_step(self, step: str) -> None:
+        """Run one step: bias | dark | flat (make a master), calibrate, register or stack."""
+        if self.running:
+            return
+        folder = self.output_folder()
+        if folder is None:
+            self._warn("저장할 폴더를 정하세요. (설정 · 출력 탭)")
+            return
+        settings = self.settings()
+        if step in KIND_LABELS:
+            frames = self.lists[step].paths()
+            if not frames:
+                self._warn(f"{KIND_TITLES[step]} 프레임을 추가하세요.")
+                return
+            if not self._confirm_overwrite([folder / f"master_{step}.fits"]):
+                return
+            bias = self.master_path("bias") if step == "flat" else None
+            job = TaskJob("master", (step, frames, settings, folder, bias))
+            header = f"{KIND_LABELS[step]} 만들기: {len(frames)}장" + (f" (바이어스 {bias.name} 제거)" if bias else "")
+        elif step == "calibrate":
+            lights = self.lists["light"].paths()
+            masters = {k: self.master_path(k) for k in KIND_LABELS}
+            if not lights:
+                self._warn("라이트 프레임을 추가하세요.")
+                return
+            if not any(masters.values()):
+                self._warn("마스터 프레임(바이어스·다크·플랫)을 하나 이상 지정하세요.\n먼저 마스터를 만들거나 설정 · 출력 탭에서 파일을 고르세요.")
+                return
+            if not self._confirm_mono(lights[0]) or not self._confirm_overwrite(
+                    [folder / "calibrated" / f"cal_{p.stem}.fits" for p in lights]):
+                return
+            job = TaskJob("calibrate", (lights, masters, settings, folder))
+            header = f"라이트 보정: {len(lights)}장"
+        elif step == "register":
+            from_sequence = bool(self.lists["sequence"].paths())
+            frames = self.lists["sequence"].paths() or self.lists["light"].paths()
+            if len(frames) < 2:
+                self._warn("정렬하려면 프레임이 2장 이상 필요합니다. 작업 프레임이나 라이트 목록을 채우세요.")
+                return
+            if not from_sequence and not self._confirm_mono(frames[0]):
+                return
+            if not self._confirm_overwrite([folder / "registered" / f"r_{p.stem}.fits" for p in frames]):
+                return
+            job = TaskJob("register", (frames, settings, folder))
+            header = f"정렬: {len(frames)}장" + ("" if from_sequence else " (작업 프레임이 비어 있어 라이트를 사용합니다)")
+        elif step == "stack":
+            frames = self.lists["sequence"].paths()
+            if not frames:
+                self._warn("작업 프레임이 비어 있습니다.\n라이트 보정과 정렬을 먼저 실행하거나, 정렬된 프레임을 작업 프레임 목록에 직접 추가하세요.")
+                return
+            output = self.output_path()
+            if not self._confirm_overwrite([output]):
+                return
+            job = TaskJob("stack", (frames, settings, output))
+            header = f"합성: {len(frames)}장 (정렬된 프레임으로 가정)"
+        else:
+            raise ValueError(f"unknown step {step!r}")
+        self._launch(job, dict(STEP_WEIGHTS[step]), "시작: " + header)
+
+    def _launch(self, job, weights: dict[str, float], header: str) -> None:
+        self._stages = list(weights)
+        self._weights = weights
         self._stage = ""
         self._started = time.monotonic()
         self.log.clear()
-        self._log(f"시작: 라이트 {len(inputs.lights)}장, 다크 {len(inputs.darks)}, 플랫 {len(inputs.flats)}, 바이어스 {len(inputs.biases)}")
-        self._job = PipelineJob(inputs, self.settings(), output)
-        self._job.start()
+        self._log(header)
+        self._job = job
+        job.start()
         self.progress.setValue(0)
         self.status.setText("작업 프로세스를 준비하는 중…")
         self._set_running(True)
@@ -430,7 +581,11 @@ class PipelinePanel(QWidget):
                 self._on_progress(*event[1:])
             elif kind == "done":
                 self._finish(f"완료 ({time.monotonic() - self._started:.0f}초)")
-                self._on_done(event[1])
+                result = event[1]
+                if isinstance(result, PipelineResult):
+                    self._on_done(result)
+                else:
+                    self._on_step_done(result)
             elif kind == "cancelled":
                 self._finish("취소됨")
                 self._log("취소되었습니다.")
@@ -451,15 +606,15 @@ class PipelinePanel(QWidget):
         if stage != self._stage:
             self._stage = stage
             self._log(f"▶ {message or STAGE_LABELS.get(stage, stage)}")
-        total_weight = sum(STAGE_WEIGHTS[s] for s in self._stages) or 1
-        before = sum(STAGE_WEIGHTS[s] for s in self._stages[: self._stages.index(stage)]) if stage in self._stages else 0
+        total_weight = sum(self._weights.values()) or 1
+        before = sum(self._weights[s] for s in self._stages[: self._stages.index(stage)]) if stage in self._stages else 0
         fraction = min(1.0, done / total) if total else 0.0
-        self.progress.setValue(round(1000 * (before + STAGE_WEIGHTS.get(stage, 0) * fraction) / total_weight))
+        self.progress.setValue(round(1000 * (before + self._weights.get(stage, 0) * fraction) / total_weight))
         self.status.setText(f"{STAGE_LABELS.get(stage, stage)}  {done}/{total}   경과 {time.monotonic() - self._started:.0f}초")
 
     def _on_done(self, result: PipelineResult) -> None:
         self.progress.setValue(1000)
-        method = {value: label for label, value in METHODS}.get(result.method, result.method)
+        method = METHOD_LABELS.get(result.method, result.method)
         stages = " / ".join(f"{STAGE_LABELS.get(k, k)} {v:.1f}" for k, v in result.seconds.items() if k != "total")
         self._log(f"✔ 완료: {result.frames_used}/{result.frames_total}장 합성 ({method}, 기준 프레임 #{result.reference + 1})")
         self._log(f"  크기 {result.shape[1]}×{result.shape[0]}, 소요 {result.seconds['total']:.1f}초 ({stages})")
@@ -469,3 +624,16 @@ class PipelinePanel(QWidget):
             self._log(f"  {STAGE_LABELS[stage]}에서 밝기 이상으로 제외: {', '.join(names)}")
         self._log(f"  저장: {result.output}")
         self.resultReady.emit(str(result.output))
+
+    def _on_step_done(self, result: StepResult) -> None:
+        """Log a finished step and hand its output to the next one."""
+        self.progress.setValue(1000)
+        for line in result.lines:
+            self._log(line)
+        if result.kind.startswith("master:"):
+            self.set_master(result.kind.split(":", 1)[1], result.outputs[0])
+        elif result.kind in ("calibrate", "register"):
+            self.lists["sequence"].replace_paths(result.outputs)
+            self._log(f"  → 작업 프레임 {len(result.outputs)}장으로 교체했습니다")
+        if result.open_path is not None:
+            self.resultReady.emit(str(result.open_path))

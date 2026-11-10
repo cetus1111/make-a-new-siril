@@ -1,8 +1,12 @@
-"""End-to-end processing: master bias/dark/flat, then calibrate, register and stack the lights, then save.
+"""Processing tasks: the whole chain at once, or each step on its own (Siril style).
 
-There is no Qt here, so this runs in a worker process (see `astrokit.jobs`) or from a script.
-Progress callbacks receive (stage, done, total, message); `should_cancel` is polled from them and
-from the library's own progress hooks, and `Cancelled` is raised when it returns True.
+There is no Qt here, so tasks run in a worker process (see `astrokit.jobs`) or from a script.
+Every task takes `progress(stage, done, total, message)` and `should_cancel()`; `Cancelled` is raised
+(from the progress hooks too) when `should_cancel` returns True.
+
+- `run_pipeline`: masters -> calibrate, register and stack in one pass -> save, without intermediate files.
+- `task_master`, `task_calibrate`, `task_register`, `task_stack`: the same work as separate steps that
+  write their results to disk, so any step can be repeated or started from existing files.
 """
 
 from __future__ import annotations
@@ -12,16 +16,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from astrokit.calibration import combine_frames, make_master_flat
-from astrokit.io import write_fits
-from astrokit.stacking import stack_lights
+import numpy as np
+
+from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
+from astrokit.io import read_fits, write_fits
+from astrokit.stacking import register_files, stack_aligned, stack_lights
 
 STAGES = ("bias", "dark", "flat", "analyze", "stack", "save")
+KIND_LABELS = {"bias": "마스터 바이어스", "dark": "마스터 다크", "flat": "마스터 플랫"}
+METHOD_LABELS = {"sigma": "시그마 클리핑", "winsorized": "윈저라이즈드 시그마", "mean": "평균", "median": "중앙값"}
 Progress = Callable[[str, int, int, str], None]
 
 
 class Cancelled(Exception):
-    """Raised inside a running pipeline when the user cancels."""
+    """Raised inside a running task when the user cancels."""
 
 
 @dataclass
@@ -30,6 +38,9 @@ class PipelineInputs:
     darks: list[Path] = field(default_factory=list)
     flats: list[Path] = field(default_factory=list)
     biases: list[Path] = field(default_factory=list)
+    master_bias: Path | None = None  # used when there are no bias frames
+    master_dark: Path | None = None
+    master_flat: Path | None = None
 
 
 @dataclass
@@ -60,10 +71,52 @@ class PipelineResult:
     shape: tuple[int, int]
 
 
+@dataclass
+class StepResult:
+    kind: str  # "master:bias", "master:dark", "master:flat", "calibrate", "register" or "stack"
+    outputs: list[Path]
+    open_path: Path | None  # the file worth showing in the viewer
+    lines: list[str]  # summary for the log
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    seconds: float = 0.0
+
+
 def planned_stages(inputs: PipelineInputs) -> list[str]:
-    """The stages a run with these inputs goes through, in order."""
-    present = {"bias": inputs.biases, "dark": inputs.darks, "flat": inputs.flats}
+    """The stages a full run with these inputs goes through, in order."""
+    present = {"bias": inputs.biases or inputs.master_bias, "dark": inputs.darks or inputs.master_dark,
+               "flat": inputs.flats or inputs.master_flat}
     return [s for s in STAGES if s not in present or present[s]]
+
+
+def _reporter(progress: Progress | None, should_cancel: Callable[[], bool] | None):
+    def report(stage: str, done: int, total: int, message: str = "") -> None:
+        if should_cancel and should_cancel():
+            raise Cancelled()
+        if progress:
+            progress(stage, done, total, message)
+
+    return report
+
+
+def _load_master(path: Path, label: str) -> np.ndarray:
+    data = np.asarray(read_fits(path).data, dtype=np.float32)
+    if data.ndim != 2:
+        raise ValueError(f"{path.name}: {label}은(는) 모노(2D) 이미지여야 합니다")
+    return data
+
+
+def _clip_options(settings: PipelineSettings) -> dict:
+    return dict(method=settings.method, sigma_low=settings.sigma_low, sigma_high=settings.sigma_high,
+                auto_winsorize=settings.auto_winsorize, workers=settings.workers)
+
+
+def _build_master(kind: str, paths, settings: PipelineSettings, report, **extra):
+    label = KIND_LABELS[kind]
+    report(kind, 0, 1, f"{label} 합성 중 ({len(paths)}장)")
+    builder = make_master_flat if kind == "flat" else combine_frames
+    return builder([Path(p) for p in paths],
+                   progress=lambda _s, done, total: report(kind, done, total, f"{label} 합성 중"),
+                   **_clip_options(settings), **extra)
 
 
 def run_pipeline(
@@ -74,6 +127,7 @@ def run_pipeline(
     progress: Progress | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> PipelineResult:
+    """Everything at once. A kind with frames is built from them; otherwise its master file (if given) is loaded."""
     if not inputs.lights:
         raise ValueError("라이트 프레임이 없습니다")
     output = Path(output)
@@ -82,69 +136,189 @@ def run_pipeline(
     seconds: dict[str, float] = {}
     masters: dict[str, Path] = {}
     rejected: dict[str, list[str]] = {}
+    report = _reporter(progress, should_cancel)
 
-    def report(stage: str, done: int, total: int, message: str = "") -> None:
-        if should_cancel and should_cancel():
-            raise Cancelled()
-        if progress:
-            progress(stage, done, total, message)
-
-    clip = dict(method=settings.method, sigma_low=settings.sigma_low, sigma_high=settings.sigma_high,
-                auto_winsorize=settings.auto_winsorize, workers=settings.workers)
-
-    def build(stage: str, label: str, paths: list[Path], **extra):
+    def master_array(kind: str, frames, master_path, **extra):
         began = time.perf_counter()
-        report(stage, 0, 1, f"{label} 합성 중 ({len(paths)}장)")
-        builder = make_master_flat if stage == "flat" else combine_frames
-        master = builder(paths, progress=lambda _s, done, total: report(stage, done, total, f"{label} 합성 중"),
-                         **clip, **extra)
-        seconds[stage] = time.perf_counter() - began
-        if master.rejected:
-            rejected[stage] = [p.name for p in master.rejected]
-        if settings.save_masters:
-            masters[stage] = output.parent / f"master_{stage}.fits"
-            write_fits(masters[stage], master.data, master.header)
-        return master
+        if frames:
+            master = _build_master(kind, frames, settings, report, **extra)
+            seconds[kind] = time.perf_counter() - began
+            if master.rejected:
+                rejected[kind] = [p.name for p in master.rejected]
+            if settings.save_masters:
+                masters[kind] = output.parent / f"master_{kind}.fits"
+                write_fits(masters[kind], master.data, master.header)
+            return master.data
+        if master_path:
+            report(kind, 0, 1, f"{KIND_LABELS[kind]} 불러오는 중")
+            data = _load_master(Path(master_path), KIND_LABELS[kind])
+            seconds[kind] = time.perf_counter() - began
+            report(kind, 1, 1, f"{KIND_LABELS[kind]} 불러옴")
+            return data
+        return None
 
-    bias = build("bias", "마스터 바이어스", inputs.biases) if inputs.biases else None
-    dark = build("dark", "마스터 다크", inputs.darks) if inputs.darks else None
-    flat = (build("flat", "마스터 플랫", inputs.flats, bias=None if bias is None else bias.data)
-            if inputs.flats else None)
+    bias = master_array("bias", inputs.biases, inputs.master_bias)
+    dark = master_array("dark", inputs.darks, inputs.master_dark)
+    flat = master_array("flat", inputs.flats, inputs.master_flat, bias=bias)
 
     began = time.perf_counter()
     labels = {"analyze": "별 검출·정렬 계산", "stack": "합성"}
     report("analyze", 0, len(inputs.lights), labels["analyze"])
     result = stack_lights(
-        inputs.lights,
-        dark=None if dark is None else dark.data,
-        bias=None if bias is None else bias.data,
-        flat=None if flat is None else flat.data,
-        reference=settings.reference,
-        model=settings.model,
-        interpolation=settings.interpolation,
+        inputs.lights, dark=dark, bias=bias, flat=flat,
+        reference=settings.reference, model=settings.model, interpolation=settings.interpolation,
         normalize=settings.normalize,
         progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
-        **clip,
+        **_clip_options(settings),
     )
     seconds["stack"] = time.perf_counter() - began
 
     report("save", 0, 1, "저장 중")
     began = time.perf_counter()
     header = result.header
-    header["HISTORY"] = f"astrokit calibration: bias={len(inputs.biases)} dark={len(inputs.darks)} flat={len(inputs.flats)}"
+
+    def source(frames, master_path) -> str:
+        return str(len(frames)) if frames else ("master" if master_path else "0")
+
+    header["HISTORY"] = (f"astrokit calibration: bias={source(inputs.biases, inputs.master_bias)} "
+                         f"dark={source(inputs.darks, inputs.master_dark)} flat={source(inputs.flats, inputs.master_flat)}")
     write_fits(output, result.data, header)
     seconds["save"] = time.perf_counter() - began
     seconds["total"] = time.perf_counter() - started
     report("save", 1, 1, "저장 완료")
     return PipelineResult(
-        output=output,
-        masters=masters,
-        frames_used=len(result.used),
-        frames_total=len(inputs.lights),
-        failed=[(path.name, reason) for path, reason in result.failed],
-        rejected=rejected,
-        method=result.method,
-        reference=result.reference,
-        seconds=seconds,
-        shape=tuple(result.data.shape),
+        output=output, masters=masters, frames_used=len(result.used), frames_total=len(inputs.lights),
+        failed=[(path.name, reason) for path, reason in result.failed], rejected=rejected,
+        method=result.method, reference=result.reference, seconds=seconds, shape=tuple(result.data.shape),
     )
+
+
+def task_master(
+    kind: str,
+    frames: list[Path],
+    settings: PipelineSettings,
+    output_dir: str | Path,
+    bias_master: Path | None = None,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Combine bias, dark or flat frames into `master_<kind>.fits` (a flat uses `bias_master` if given)."""
+    if kind not in KIND_LABELS:
+        raise ValueError(f"kind must be one of {tuple(KIND_LABELS)}")
+    if not frames:
+        raise ValueError(f"{KIND_LABELS[kind]}를 만들 프레임이 없습니다")
+    report = _reporter(progress, should_cancel)
+    began = time.perf_counter()
+    extra = {}
+    if kind == "flat" and bias_master:
+        extra["bias"] = _load_master(Path(bias_master), KIND_LABELS["bias"])
+    master = _build_master(kind, frames, settings, report, **extra)
+    output = Path(output_dir) / f"master_{kind}.fits"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report(kind, 1, 1, "저장 중")
+    write_fits(output, master.data, master.header)
+    lines = [f"✔ {KIND_LABELS[kind]}: {len(master.used)}/{len(frames)}장 합성 ({METHOD_LABELS.get(master.method, master.method)})",
+             f"  저장: {output}"]
+    if master.rejected:
+        lines.insert(1, f"  밝기 이상으로 제외: {', '.join(p.name for p in master.rejected)}")
+    if extra:
+        lines.insert(1, f"  바이어스 제거: {Path(bias_master).name}")
+    return StepResult(f"master:{kind}", [output], output, lines, seconds=time.perf_counter() - began)
+
+
+def task_calibrate(
+    lights: list[Path],
+    masters: dict[str, Path | None],
+    settings: PipelineSettings,
+    output_dir: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Write `(light - dark) / flat` (bias only if no dark) for every light into `<output_dir>/calibrated`."""
+    if not lights:
+        raise ValueError("라이트 프레임이 없습니다")
+    chosen = {k: Path(p) for k, p in masters.items() if p}
+    if not chosen:
+        raise ValueError("마스터 프레임(바이어스·다크·플랫)을 하나 이상 지정하세요")
+    report = _reporter(progress, should_cancel)
+    began = time.perf_counter()
+    arrays = {}
+    for kind, path in chosen.items():
+        report("calibrate", 0, len(lights), f"{KIND_LABELS[kind]} 불러오는 중")
+        arrays[kind] = _load_master(path, KIND_LABELS[kind])
+    folder = Path(output_dir) / "calibrated"
+    outputs = calibrate_files(
+        lights, folder, dark=arrays.get("dark"), bias=arrays.get("bias"), flat=arrays.get("flat"),
+        progress=lambda done, total: report("calibrate", done, total, "라이트 보정"),
+    )
+    used = ", ".join(f"{KIND_LABELS[k]}={p.name}" for k, p in chosen.items())
+    lines = [f"✔ 라이트 보정: {len(outputs)}장 저장", f"  사용한 마스터: {used}", f"  저장: {folder}"]
+    if "dark" in arrays and "bias" in arrays:
+        lines.insert(2, "  (다크가 있어 바이어스는 라이트에 따로 빼지 않습니다: 다크에 바이어스가 들어 있다고 가정)")
+    return StepResult("calibrate", outputs, outputs[0], lines, seconds=time.perf_counter() - began)
+
+
+def task_register(
+    frames: list[Path],
+    settings: PipelineSettings,
+    output_dir: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Align every frame to a reference by its stars and write the results into `<output_dir>/registered`."""
+    if len(frames) < 2:
+        raise ValueError("정렬하려면 프레임이 2장 이상 필요합니다")
+    report = _reporter(progress, should_cancel)
+    labels = {"analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장"}
+    began = time.perf_counter()
+    folder = Path(output_dir) / "registered"
+    result = register_files(
+        frames, folder, reference=settings.reference, model=settings.model, interpolation=settings.interpolation,
+        workers=settings.workers, progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
+    )
+    lines = [f"✔ 정렬: {len(result.outputs)}/{len(frames)}장 저장 (기준 프레임 #{result.reference + 1})", f"  저장: {folder}"]
+    lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
+    return StepResult("register", result.outputs, result.reference_output, lines,
+                      [(p.name, r) for p, r in result.failed], time.perf_counter() - began)
+
+
+def task_stack(
+    frames: list[Path],
+    settings: PipelineSettings,
+    output: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Stack frames that are already aligned and save the result."""
+    if not frames:
+        raise ValueError("합성할 프레임이 없습니다")
+    report = _reporter(progress, should_cancel)
+    labels = {"analyze": "프레임 밝기 측정", "stack": "합성"}
+    began = time.perf_counter()
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result = stack_aligned(
+        frames, reference=settings.reference, method=settings.method, sigma_low=settings.sigma_low,
+        sigma_high=settings.sigma_high, normalize=settings.normalize, auto_winsorize=settings.auto_winsorize,
+        workers=settings.workers, progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
+    )
+    report("save", 0, 1, "저장 중")
+    write_fits(output, result.data, result.header)
+    lines = [f"✔ 합성: {len(result.used)}/{len(frames)}장 ({METHOD_LABELS.get(result.method, result.method)})",
+             f"  크기 {result.data.shape[1]}×{result.data.shape[0]}", f"  저장: {output}"]
+    lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
+    return StepResult("stack", [output], output, lines, [(p.name, r) for p, r in result.failed],
+                      time.perf_counter() - began)
+
+
+TASKS = {
+    "pipeline": run_pipeline,
+    "master": task_master,
+    "calibrate": task_calibrate,
+    "register": task_register,
+    "stack": task_stack,
+}
