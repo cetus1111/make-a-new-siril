@@ -203,15 +203,18 @@ def test_a_worker_is_prepared_when_an_image_is_selected_not_while_running(qapp, 
     assert no_prewarm == ["prepare"]
 
 
-def test_the_background_menu_sits_after_the_calibration_menu_and_owns_a_docked_library(qapp):
+def test_the_library_and_background_menus_follow_the_calibration_menu(qapp):
     window = ViewerWindow()
-    assert [a.text() for a in window.menuBar().actions()] == ["파일", "보기", "보정", "배경 추출"]
-    menu = window.menuBar().actions()[3].menu()
-    assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
-        "선택한 이미지 배경 추출", "열린 이미지를 라이브러리에 추가", "라이브러리 보기", "작업 취소"]
-    assert all(a.statusTip() for a in menu.actions() if not a.isSeparator() and a.text() != "작업 취소")
+    assert [a.text() for a in window.menuBar().actions()] == ["파일", "보기", "보정", "라이브러리", "배경 추출"]
+    library, background = (window.menuBar().actions()[i].menu() for i in (3, 4))
+    assert [a.text() for a in library.actions()] == ["라이브러리에 저장", "라이브러리 보기"]
+    assert [a.text() for a in background.actions() if not a.isSeparator()] == ["선택한 이미지 배경 추출", "작업 취소"]
+    assert all(a.statusTip() for m in (library, background) for a in m.actions() if not a.isSeparator() and a.text() != "작업 취소")
     assert window.background_dock.widget() is window.background_panel
     assert window.background_dock.toggleViewAction() in window.view_menu.actions()
+    window.background_dock.hide()
+    window.bg_show_action.trigger()  # shows the dock that holds the library
+    assert not window.background_dock.isHidden()
     # the background settings left the 보정 panel
     assert not hasattr(window.pipeline_panel, "bg_model_box")
 
@@ -232,10 +235,10 @@ def test_finished_stacks_arrive_in_the_library_and_the_open_image_can_be_added(q
 
     other = tmp_path / "other.fits"
     write_fits(other, np.zeros((8, 8), np.float32))
-    window._add_open_image()  # nothing open yet
+    window.bg_add_action.trigger()  # nothing open yet
     assert window.background_panel.images() == [stack]
     assert window.open_path(other)
-    window._add_open_image()
+    window.bg_add_action.trigger()
     assert window.background_panel.images() == [stack, other] and window.background_panel.selected_path() == other
     window.background_panel.library.itemDoubleClicked.emit(window.background_panel.library.item(0))
     assert window._path == stack  # double-clicking a library entry shows it

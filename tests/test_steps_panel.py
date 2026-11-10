@@ -275,7 +275,7 @@ def test_output_folder_is_suggested_from_any_frame_list(qapp, tmp_path):
 
 def test_calibration_menu_comes_after_file_and_view_and_runs_the_steps(qapp, monkeypatch):
     window = ViewerWindow()
-    assert [action.text() for action in window.menuBar().actions()] == ["파일", "보기", "보정", "배경 추출"]
+    assert [action.text() for action in window.menuBar().actions()] == ["파일", "보기", "보정", "라이브러리", "배경 추출"]
     menu = window.menuBar().actions()[2].menu()
     texts = [a.text() for a in menu.actions() if not a.isSeparator()]
     assert texts == ["마스터 바이어스 만들기", "마스터 다크 만들기", "마스터 플랫 만들기", "라이트 보정", "정렬", "합성",
