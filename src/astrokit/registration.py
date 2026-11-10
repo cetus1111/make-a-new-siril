@@ -28,6 +28,8 @@ _INTERPOLATION = {
 INTERPOLATIONS = tuple(_INTERPOLATION)
 _FOOTPRINT = {"nearest": 0, "linear": 1, "cubic": 2, "lanczos": 4}
 _THRESHOLDS = (80.0, 40.0, 20.0, 10.0, 5.0)
+_BIN_PIXELS = 12_000_000
+_MIN_BINNED_STARS = 20
 
 
 class RegistrationError(ValueError):
@@ -63,6 +65,7 @@ def detect_stars(
     max_elongation: float = 2.0,
     max_concentration: float = 0.6,
     saturation: float | None = None,
+    bin_factor: int | None = None,
 ) -> np.ndarray:
     """Return an (N, 3) array of x, y, flux for the brightest round, unsaturated stars, brightest first.
 
@@ -72,15 +75,33 @@ def detect_stars(
     brightest stars also give the most precise centers.
     max_concentration: reject objects whose peak pixel holds more than this fraction of their flux.
     A hot pixel holds all of it; even a badly undersampled star (FWHM 1.4 px) stays below 0.5.
+    bin_factor: candidates are found on an image block-averaged by this factor (4x less data for 2),
+    then every center is refined on the full-resolution pixels, so precision is unchanged. Default:
+    2 for images of 12 MP or more, otherwise 1 (off). If fewer than 20 stars are found this way the
+    full-resolution search is used instead (sparse fields, or stars too sharp to survive binning).
     """
     data = np.ascontiguousarray(image, dtype=np.float32)
     if data.ndim != 2:
         raise ValueError("detect_stars needs a 2D image; use a luminance image for color data")
-    background = sep.Background(data, bw=64, bh=64, fw=3, fh=3)
-    sub = data - background.back()
+    options = dict(
+        max_stars=max_stars, threshold=threshold, min_area=min_area, max_elongation=max_elongation,
+        max_concentration=max_concentration, saturation=saturation,
+    )
+    factor = bin_factor if bin_factor is not None else (2 if data.size >= _BIN_PIXELS else 1)
+    if factor > 1:
+        stars = _detect_binned(data, factor, options)
+        if len(stars) >= _MIN_BINNED_STARS:
+            return stars
+    return _detect_full(data, options)
+
+
+def _candidates(sub, rms, *, max_stars, threshold, min_area, max_elongation, max_concentration, saturation):
+    """The brightest round, unsaturated objects of a background-subtracted image (level lowered as needed)."""
     for level in _THRESHOLDS if threshold is None else (threshold,):
-        objs = sep.extract(sub, level, err=background.globalrms, minarea=min_area)
-        ok = ((objs["flag"] & 0x0E) == 0) & (objs["flux"] > 0)
+        objs = sep.extract(sub, level, err=rms, minarea=min_area)
+        # flags: 1 merged with a neighbour (sep's deblending is not repeatable), 2 truncated at the
+        # edge, 4 overflow, 8 singular: none of them gives a clean center
+        ok = ((objs["flag"] & 0x0F) == 0) & (objs["flux"] > 0)
         ok &= objs["a"] <= max_elongation * np.maximum(objs["b"], 1e-3)
         ok &= objs["peak"] <= max_concentration * objs["flux"]
         if saturation is not None:
@@ -88,14 +109,50 @@ def detect_stars(
         objs = objs[ok]
         if len(objs) >= max_stars:
             break
+    return objs[np.argsort(objs["flux"])[::-1][:max_stars]]
+
+
+def _detect_full(data: np.ndarray, options: dict) -> np.ndarray:
+    background = sep.Background(data, bw=64, bh=64, fw=3, fh=3)
+    sub = data - background.back()
+    objs = _candidates(sub, background.globalrms, **options)
     if len(objs) == 0:
         return np.empty((0, 3))
-    objs = objs[np.argsort(objs["flux"])[::-1][:max_stars]]
     sigma = float(np.clip(np.median(objs["a"]), 1.0, 4.0))
     x, y, flag = sep.winpos(sub, objs["x"], objs["y"], sigma)
     good = (flag == 0) & np.isfinite(x) & np.isfinite(y)
     good &= np.hypot(x - objs["x"], y - objs["y"]) < 2.0
     return np.column_stack([x[good], y[good], objs["flux"][good]])
+
+
+def _detect_binned(data: np.ndarray, factor: int, options: dict) -> np.ndarray:
+    h, w = data.shape
+    # crop to a multiple of the factor: with a fractional ratio INTER_AREA splits a hot pixel over two
+    # binned pixels, which then passes the concentration test
+    crop = np.ascontiguousarray(data[: h // factor * factor, : w // factor * factor])
+    small = cv2.resize(crop, (crop.shape[1] // factor, crop.shape[0] // factor), interpolation=cv2.INTER_AREA)
+    scale_y = scale_x = float(factor)
+    background = sep.Background(small, bw=max(8, 64 // factor), bh=max(8, 64 // factor), fw=3, fh=3)
+    back = background.back()
+    objs = _candidates(small - back, background.globalrms, **options)
+    if len(objs) == 0:
+        return np.empty((0, 3))
+    sigma = float(np.clip(np.median(objs["a"]) * factor, 1.0, 4.0))
+    half = int(math.ceil(4 * sigma)) + 3
+    stars = []
+    for obj in objs:
+        guess_x, guess_y = (obj["x"] + 0.5) * scale_x - 0.5, (obj["y"] + 0.5) * scale_y - 0.5
+        xi, yi = int(round(guess_x)), int(round(guess_y))
+        if xi < half or yi < half or xi >= w - half or yi >= h - half:
+            continue
+        level = back[min(max(int(round(obj["y"])), 0), back.shape[0] - 1), min(max(int(round(obj["x"])), 0), back.shape[1] - 1)]
+        window = data[yi - half:yi + half + 1, xi - half:xi + half + 1] - level
+        local_x, local_y = guess_x - (xi - half), guess_y - (yi - half)
+        x, y, flag = sep.winpos(window, np.array([local_x]), np.array([local_y]), sigma)
+        if flag[0] or not (np.isfinite(x[0]) and np.isfinite(y[0])) or math.hypot(x[0] - local_x, y[0] - local_y) >= 2.0:
+            continue
+        stars.append((xi - half + x[0], yi - half + y[0], obj["flux"] * scale_x * scale_y))
+    return np.array(stars).reshape(-1, 3)
 
 
 def _apply(matrix: np.ndarray, xy: np.ndarray) -> np.ndarray:

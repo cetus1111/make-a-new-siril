@@ -78,6 +78,54 @@ def test_detect_stars_stops_at_a_high_threshold_when_the_field_is_rich():
     assert len(fixed) == 100 and fixed[:, 2].min() >= stars[:, 2].min() * 0.95
 
 
+def test_binned_detection_keeps_full_resolution_accuracy():
+    xy, flux = make_field()
+    img = render(xy, flux)
+    full = detect_stars(img, bin_factor=1)
+    binned = detect_stars(img, bin_factor=2)
+    assert len(binned) > 100 and (np.diff(binned[:, 2]) <= 0).all()
+    dist, _ = cKDTree(xy).query(binned[:, :2])
+    assert np.median(dist) < 0.05 and np.percentile(dist, 90) < 0.15
+    same, _ = cKDTree(full[:, :2]).query(binned[:, :2])
+    assert np.median(same) < 0.03 and (same < 0.5).mean() > 0.97
+
+
+def test_binned_detection_handles_odd_sizes_hot_pixels_and_borders():
+    xy, flux = make_field()
+    hot = [(100, 100), (300, 700), (500, 201)]
+    img = render(xy, flux, shape=(801, 1203), hot=hot)
+    stars = detect_stars(img, bin_factor=2)
+    assert len(stars) > 100
+    assert all(np.hypot(stars[:, 0] - x, stars[:, 1] - y).min() > 2 for y, x in hot)
+    dist, _ = cKDTree(xy).query(stars[:, :2])
+    assert np.median(dist) < 0.05
+    assert stars[:, 0].min() > 5 and stars[:, 1].min() > 5
+
+
+def test_binned_detection_falls_back_to_full_resolution_when_few_stars():
+    xy, flux = make_field(n=12, seed=3)
+    img = render(xy, flux)
+    assert np.array_equal(detect_stars(img, bin_factor=2), detect_stars(img, bin_factor=1))
+
+
+def test_binning_switches_on_by_image_size(monkeypatch):
+    import astrokit.registration as registration
+
+    xy, flux = make_field()
+    img = render(xy, flux)
+    monkeypatch.setattr(registration, "_BIN_PIXELS", 100_000)
+    assert np.array_equal(detect_stars(img), detect_stars(img, bin_factor=2))
+    monkeypatch.setattr(registration, "_BIN_PIXELS", 10**9)
+    assert np.array_equal(detect_stars(img), detect_stars(img, bin_factor=1))
+
+
+def test_registration_with_binned_detection_recovers_the_transform():
+    truth = similarity(0.4, 1.0005, 30.4, -17.8)
+    ref, frame = frame_pair(truth)
+    registration = estimate_registration(detect_stars(ref, bin_factor=2), detect_stars(frame, bin_factor=2))
+    assert corner_error(registration.matrix, truth) < 0.1 and registration.rms < 0.1
+
+
 def test_detect_stars_ignores_hot_pixels_and_saturated_stars():
     xy, flux = make_field()
     hot = [(100, 100), (300, 700), (500, 200)]
