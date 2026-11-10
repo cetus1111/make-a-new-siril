@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from astrokit.jobs import PipelineJob, TaskJob
+from astrokit.jobs import PipelineJob, TaskJob, prepare_worker, shutdown_workers
 from astrokit.pipeline import (
     KIND_LABELS,
     METHOD_LABELS,
@@ -209,6 +209,8 @@ class PipelinePanel(QWidget):
         self.lists = {kind: FileList(kind) for kind in LIST_TITLES}
         for kind in KIND_TITLES:
             self.lists[kind].changed.connect(self._suggest_output_folder)
+        for file_list in self.lists.values():
+            file_list.changed.connect(self._prewarm_worker)
         self.lists["sequence"].setToolTip(
             "정렬·합성 단계가 읽는 목록입니다. 라이트 보정과 정렬이 끝나면 결과 파일로 자동 교체되고, 직접 추가해도 됩니다.")
         self.classify_button = QPushButton("폴더에서 자동 분류…")
@@ -399,6 +401,14 @@ class PipelinePanel(QWidget):
             name += ".fits"
         return Path(self.folder_edit.text().strip()) / name
 
+    def _prewarm_worker(self) -> None:
+        """Once frames are being chosen a run is likely: have a worker process loaded and waiting.
+
+        Not while a job runs: the warm-up would compete with it for the CPU (and `_finish` prepares one anyway).
+        """
+        if not self.running and any(file_list.list.count() for file_list in self.lists.values()):
+            prepare_worker()
+
     def _suggest_output_folder(self) -> None:
         if self.folder_edit.text().strip() not in ("", self._auto_folder):
             return
@@ -564,6 +574,7 @@ class PipelinePanel(QWidget):
         if self._job is not None:
             self._job.terminate()
             self._job = None
+        shutdown_workers()
 
     def _set_running(self, running: bool) -> None:
         self.start_button.setEnabled(not running)
@@ -601,6 +612,7 @@ class PipelinePanel(QWidget):
         self._job = None
         self.status.setText(status)
         self._set_running(False)
+        prepare_worker()  # the next step starts at once
 
     def _on_progress(self, stage: str, done: int, total: int, message: str) -> None:
         if stage != self._stage:

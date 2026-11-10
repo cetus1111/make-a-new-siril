@@ -219,6 +219,41 @@ def test_one_pass_run_loads_masters_for_kinds_without_frames(qapp, tmp_path, mon
     assert "(파일에서 불러옴: 마스터 다크)" in panel.log.toPlainText()
 
 
+def test_a_worker_is_prepared_when_frames_are_chosen_and_after_every_job(qapp, tmp_path, monkeypatch, fake_tasks, no_prewarm):
+    silence(monkeypatch)
+    panel = PipelinePanel()
+    assert no_prewarm == []  # opening the panel starts nothing
+    panel.add_files("bias", touch(tmp_path / "raw", "Bias_1.fits", "Bias_2.fits"))
+    assert no_prewarm == ["prepare"]
+    panel.lists["bias"].clear_all()
+    assert no_prewarm == ["prepare"]  # empty lists: nothing to prepare for
+    panel.add_files("bias", touch(tmp_path / "raw", "Bias_3.fits"))
+    panel.folder_edit.setText(str(tmp_path / "out"))
+    no_prewarm.clear()
+
+    panel.run_step("bias")
+    panel.add_files("dark", touch(tmp_path / "raw", "Dark_1.fits"))
+    assert no_prewarm == []  # a running job is not slowed down by a warm-up
+    output = tmp_path / "out" / "master_bias.fits"
+    fake_tasks.instances[0].script = [("done", StepResult("master:bias", [output], output, ["✔ ok"]))]
+    panel._poll()
+    assert "prepare" in no_prewarm and not panel.running
+
+    for outcome in ([("cancelled",)], [("error", "ValueError: x", "")]):
+        no_prewarm.clear()
+        panel.run_step("bias")
+        fake_tasks.instances[-1].script = outcome
+        panel._poll()
+        assert no_prewarm == ["prepare"] and not panel.running
+
+
+def test_closing_the_window_stops_the_spare_worker(qapp, no_prewarm):
+    window = ViewerWindow()
+    no_prewarm.clear()
+    assert window.close()
+    assert no_prewarm == ["shutdown"]
+
+
 def test_the_work_frames_list_is_the_first_one_on_the_files_tab(qapp):
     from PySide6.QtWidgets import QGroupBox
 
