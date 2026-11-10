@@ -20,6 +20,9 @@ dependencies = [
     "pyqtgraph",
 ]
 
+[project.gui-scripts]
+astrokit-viewer = "astrokit.gui.app:main"
+
 [project.optional-dependencies]
 dev = ["pytest"]
 

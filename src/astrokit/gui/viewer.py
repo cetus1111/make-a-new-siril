@@ -1,0 +1,346 @@
+"""FITS viewer window: stretch controls, histogram, header table, pixel readout."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDockWidget,
+    QFileDialog,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QSlider,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from astrokit.gui import display
+from astrokit.gui.canvas import ImageCanvas
+from astrokit.io import read_fits
+
+FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
+MODE_LABELS = {"auto": "자동 (STF)", "linear": "선형", "asinh": "asinh"}
+_CHANNEL_COLORS = [(220, 220, 220)]
+_RGB_COLORS = [(230, 80, 80), (80, 200, 80), (90, 130, 240)]
+ASINH_DEFAULT = 50.0
+
+
+class HistogramPanel(pg.PlotWidget):
+    """Log-scaled histogram with a draggable black/white range."""
+
+    rangeChanged = Signal(float, float)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent, background=(24, 24, 24))
+        self.setMinimumHeight(150)
+        self.hideAxis("left")
+        self.setMenuEnabled(False)
+        self.setMouseEnabled(False, False)
+        self.getPlotItem().hideButtons()
+        self._region = pg.LinearRegionItem(values=(0.0, 1.0), orientation="vertical", brush=(255, 255, 255, 35))
+        self._region.setZValue(10)
+        self.addItem(self._region)
+        self._region.sigRegionChanged.connect(self._moved)
+        self._curves: list = []
+        self._silent = False
+
+    def set_data(self, edges: np.ndarray, counts: list[np.ndarray]) -> None:
+        for curve in self._curves:
+            self.removeItem(curve)
+        colors = _RGB_COLORS if len(counts) == 3 else _CHANNEL_COLORS
+        self._curves = [
+            self.plot(edges, np.log10(c + 1.0), stepMode="center", pen=pg.mkPen(color, width=1.5))
+            for c, color in zip(counts, colors)
+        ]
+        self.setXRange(float(edges[0]), float(edges[-1]), padding=0.0)
+
+    def set_range(self, black: float, white: float) -> None:
+        self._silent = True
+        self._region.setRegion((black, white))
+        self._silent = False
+
+    def region(self) -> tuple[float, float]:
+        low, high = self._region.getRegion()
+        return float(low), float(high)
+
+    def _moved(self) -> None:
+        if not self._silent:
+            self.rangeChanged.emit(*self.region())
+
+
+class HeaderPanel(QWidget):
+    """FITS header cards with a text filter."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("키워드·값 검색")
+        self.filter.setClearButtonEnabled(True)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["키워드", "값", "설명"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 150)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.addWidget(self.filter)
+        layout.addWidget(self.table)
+        self.filter.textChanged.connect(self._apply_filter)
+
+    def set_header(self, header) -> None:
+        cards = list(header.cards)
+        self.table.setRowCount(len(cards))
+        for row, card in enumerate(cards):
+            for column, text in enumerate((card.keyword, str(card.value), card.comment)):
+                self.table.setItem(row, column, QTableWidgetItem(text))
+        self._apply_filter(self.filter.text())
+
+    def _apply_filter(self, text: str) -> None:
+        needle = text.strip().lower()
+        for row in range(self.table.rowCount()):
+            cells = (self.table.item(row, c) for c in range(3))
+            self.table.setRowHidden(row, bool(needle) and not any(needle in item.text().lower() for item in cells if item))
+
+
+def _format_value(value) -> str:
+    return str(int(value)) if np.issubdtype(type(value), np.integer) else f"{float(value):.6g}"
+
+
+class ViewerWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Astrokit 뷰어")
+        self.resize(1280, 860)
+        self.setAcceptDrops(True)
+        self.canvas = ImageCanvas()
+        self.setCentralWidget(self.canvas)
+
+        self._image: np.ndarray | None = None
+        self._header = None
+        self._stats: display.Stats | None = None
+        self._path: Path | None = None
+        self._mode = "auto"
+        self._manual: tuple[float, float] | None = None
+        self._beta = ASINH_DEFAULT
+        self._linked = True
+        self._flip = True
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._render)
+
+        self._build_actions()
+        self._build_toolbar()
+        self._build_docks()
+        self._build_status()
+        self.canvas.hovered.connect(self._show_hover)
+        self.canvas.viewChanged.connect(self._show_zoom)
+
+    def _build_actions(self) -> None:
+        self.open_action = QAction("열기…", self)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(self.choose_file)
+        self.fit_action = QAction("창에 맞춤", self)
+        self.fit_action.triggered.connect(self.canvas.fit_to_window)
+        self.actual_action = QAction("100%", self)
+        self.actual_action.triggered.connect(self.canvas.actual_size)
+        self.quit_action = QAction("종료", self)
+        self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        self.quit_action.triggered.connect(self.close)
+
+    def _build_toolbar(self) -> None:
+        file_menu = self.menuBar().addMenu("파일")
+        file_menu.addAction(self.open_action)
+        file_menu.addSeparator()
+        file_menu.addAction(self.quit_action)
+        self.view_menu = self.menuBar().addMenu("보기")
+        self.view_menu.addAction(self.fit_action)
+        self.view_menu.addAction(self.actual_action)
+
+        bar = self.addToolBar("도구")
+        bar.setMovable(False)
+        bar.addAction(self.open_action)
+        bar.addSeparator()
+        bar.addWidget(QLabel(" 스트레치 "))
+        self.mode_box = QComboBox()
+        for mode, label in MODE_LABELS.items():
+            self.mode_box.addItem(label, mode)
+        self.mode_box.currentIndexChanged.connect(self._on_mode)
+        bar.addWidget(self.mode_box)
+        self.beta_slider = QSlider(Qt.Orientation.Horizontal)
+        self.beta_slider.setRange(0, 150)
+        self.beta_slider.setValue(round(50 * math.log10(ASINH_DEFAULT)))
+        self.beta_slider.setFixedWidth(110)
+        self.beta_slider.setEnabled(False)
+        self.beta_slider.valueChanged.connect(self._on_beta)
+        bar.addWidget(self.beta_slider)
+        self.beta_label = QLabel(f" {ASINH_DEFAULT:.0f} ")
+        bar.addWidget(self.beta_label)
+        bar.addSeparator()
+        self.linked_box = QCheckBox("채널 연동")
+        self.linked_box.setChecked(True)
+        self.linked_box.toggled.connect(self._on_linked)
+        bar.addWidget(self.linked_box)
+        self.flip_box = QCheckBox("세로 뒤집기")
+        self.flip_box.setChecked(True)
+        self.flip_box.setToolTip("FITS 규격은 첫 줄이 이미지 아래쪽입니다 (ROWORDER=TOP-DOWN 파일은 자동으로 해제)")
+        self.flip_box.toggled.connect(self._on_flip)
+        bar.addWidget(self.flip_box)
+        bar.addSeparator()
+        bar.addAction(self.fit_action)
+        bar.addAction(self.actual_action)
+
+    def _build_docks(self) -> None:
+        self.histogram = HistogramPanel()
+        self.histogram.rangeChanged.connect(self._on_range)
+        self.histogram_dock = QDockWidget("히스토그램", self)
+        self.histogram_dock.setWidget(self.histogram)
+        self.header_panel = HeaderPanel()
+        self.header_dock = QDockWidget("FITS 헤더", self)
+        self.header_dock.setWidget(self.header_panel)
+        for dock in (self.histogram_dock, self.header_dock):
+            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+            self.view_menu.addAction(dock.toggleViewAction())
+        self.resizeDocks([self.histogram_dock], [330], Qt.Orientation.Horizontal)
+        self.splitDockWidget(self.histogram_dock, self.header_dock, Qt.Orientation.Vertical)
+
+    def _build_status(self) -> None:
+        self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")
+        self._hover = QLabel("")
+        self._hover.setMinimumWidth(380)  # a fixed width keeps the status bar from reflowing while the mouse moves
+        self._zoom = QLabel("")
+        self._zoom.setMinimumWidth(50)
+        self.statusBar().addWidget(self._info, 1)
+        self.statusBar().addPermanentWidget(self._hover)
+        self.statusBar().addPermanentWidget(self._zoom)
+
+    def choose_file(self) -> None:
+        start = str(self._path.parent) if self._path else ""
+        name, _ = QFileDialog.getOpenFileName(self, "FITS 열기", start, FITS_FILTER)
+        if name:
+            self.open_path(name)
+
+    def open_path(self, path) -> bool:
+        path = Path(path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            fits_image = read_fits(path)
+            stats = display.image_stats(fits_image.data)
+        except Exception as error:  # a viewer must survive any unreadable file
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "열 수 없음", f"{path.name}\n\n{error}")
+            return False
+        QApplication.restoreOverrideCursor()
+
+        self._image, self._header, self._stats, self._path = fits_image.data, fits_image.header, stats, path
+        self._manual = None
+        self._flip = str(self._header.get("ROWORDER", "BOTTOM-UP")).strip().upper() != "TOP-DOWN"
+        self.flip_box.blockSignals(True)
+        self.flip_box.setChecked(self._flip)
+        self.flip_box.blockSignals(False)
+        self.header_panel.set_header(self._header)
+        self.histogram.set_data(*display.histogram(stats))
+        planes = display.planes_of(self._image)
+        kind = "RGB" if planes.shape[0] == 3 else "모노"
+        self._info.setText(f"{path.name}    {planes.shape[2]} × {planes.shape[1]}    {self._image.dtype}    {kind}")
+        self.setWindowTitle(f"{path.name} — Astrokit 뷰어")
+        self._render()
+        self.canvas.setFocus()
+        return True
+
+    def _params(self):
+        stats = self._stats
+        if self._mode == "auto":
+            black, white, midtone = display.auto_stretch_params(stats, self._linked)
+            return black, white, "mtf", midtone
+        black, white = display.default_range(stats, self._linked, 99.9 if self._mode == "linear" else 99.99)
+        if self._manual is not None:
+            black, white = np.full_like(black, self._manual[0]), np.full_like(white, self._manual[1])
+        return black, white, self._mode, np.full(len(black), self._beta)
+
+    def _render(self) -> None:
+        if self._image is None:
+            return
+        black, white, mode, param = self._params()
+        image = display.render(self._image, black, white, mode, param, flip=self._flip)
+        self.canvas.set_levels(display.build_pyramid(image))
+        self.histogram.set_range(float(black[0]), float(white[0]))
+
+    def _schedule_render(self) -> None:
+        self._timer.start()
+
+    def _on_mode(self, index: int) -> None:
+        self._mode = self.mode_box.itemData(index)
+        if self._mode == "auto":
+            self._manual = None
+        self.beta_slider.setEnabled(self._mode == "asinh")
+        self._schedule_render()
+
+    def _on_beta(self, value: int) -> None:
+        self._beta = 10 ** (value / 50)
+        self.beta_label.setText(f" {self._beta:.0f} ")
+        if self._mode == "asinh":
+            self._schedule_render()
+
+    def _on_linked(self, checked: bool) -> None:
+        self._linked = checked
+        self._schedule_render()
+
+    def _on_flip(self, checked: bool) -> None:
+        self._flip = checked
+        self._schedule_render()
+
+    def _on_range(self, black: float, white: float) -> None:
+        if self._image is None:
+            return
+        self._manual = (black, white)
+        if self._mode == "auto":
+            self.mode_box.blockSignals(True)
+            self.mode_box.setCurrentIndex(self.mode_box.findData("linear"))
+            self.mode_box.blockSignals(False)
+            self._mode = "linear"
+        self._schedule_render()
+
+    def _show_hover(self, x: float, y: float) -> None:
+        if self._image is None or math.isnan(x):
+            self._hover.setText("")
+            return
+        planes = display.planes_of(self._image)
+        ix, iy = int(math.floor(x)), int(math.floor(y))
+        if not (0 <= ix < planes.shape[2] and 0 <= iy < planes.shape[1]):
+            self._hover.setText("")
+            return
+        row = planes.shape[1] - 1 - iy if self._flip else iy
+        values = ", ".join(_format_value(planes[c, row, ix]) for c in range(planes.shape[0]))
+        self._hover.setText(f"X {ix + 1}   Y {row + 1}   값 {values}    ")
+
+    def _show_zoom(self) -> None:
+        self._zoom.setText(f"{self.canvas.scale * 100:.0f}%")
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            self.open_path(paths[0])
