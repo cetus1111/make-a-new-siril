@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import multiprocessing
 import sys
+from pathlib import Path
 
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
 
@@ -40,12 +41,34 @@ def apply_dark_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
+ICON_PATH = Path(__file__).parent / "assets" / "astrokit.png"
+APP_ID = "astrokit.viewer"
+
+
+def app_icon() -> QIcon:
+    return QIcon(str(ICON_PATH))
+
+
+def _set_taskbar_identity() -> None:
+    """Windows groups the taskbar button by process; naming the app gives it its own icon instead of python's."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except (AttributeError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     from astrokit.gui.viewer import ViewerWindow
 
     multiprocessing.freeze_support()  # needed once the app is frozen into an .exe
     argv = sys.argv if argv is None else argv
+    _set_taskbar_identity()
     app = QApplication.instance() or QApplication(argv)
+    app.setApplicationName("astrokit")
+    app.setWindowIcon(app_icon())
     apply_dark_theme(app)
     window = ViewerWindow()
     window.show()

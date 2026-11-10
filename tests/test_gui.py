@@ -359,3 +359,10 @@ def test_stretch_changes_are_debounced_into_one_render(qapp, tmp_path):
         window.strength_slider.setValue(value)
     QTest.qWait(120)
     assert len(calls) == 1
+
+
+def test_the_application_icon_ships_with_the_package(qapp):
+    from astrokit.gui.app import ICON_PATH, app_icon
+
+    assert ICON_PATH.is_file() and ICON_PATH.with_suffix(".ico").is_file()
+    assert not app_icon().isNull() and not app_icon().pixmap(64, 64).isNull()
