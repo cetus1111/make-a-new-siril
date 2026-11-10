@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import PipelineJob, TaskJob, prepare_worker, shutdown_workers
 from astrokit.pipeline import (
     KIND_LABELS,
@@ -259,6 +260,7 @@ class PipelinePanel(QWidget):
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         layout.addWidget(self.log)
+        block_wheel(self)
 
     def _build_masters(self) -> QGroupBox:
         box = QGroupBox("마스터 프레임")

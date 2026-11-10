@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.pipeline_panel import PipelinePanel
+from astrokit.gui.wheel import block_wheel
 from astrokit.io import read_fits
 
 FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
@@ -188,6 +189,7 @@ class ViewerWindow(QMainWindow):
         for mode, label in MODE_LABELS.items():
             self.mode_box.addItem(label, mode)
         self.mode_box.currentIndexChanged.connect(self._on_mode)
+        block_wheel(self.mode_box)
         bar.addWidget(self.mode_box)
         self.strength_slider = QSlider(Qt.Orientation.Horizontal)
         self.strength_slider.setFixedWidth(130)
