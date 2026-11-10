@@ -119,6 +119,19 @@ def test_binning_switches_on_by_image_size(monkeypatch):
     assert np.array_equal(detect_stars(img), detect_stars(img, bin_factor=1))
 
 
+def test_binning_default_starts_at_four_megapixels(monkeypatch):
+    import astrokit.registration as registration
+
+    calls = []
+    monkeypatch.setattr(registration, "_detect_binned", lambda *a, **k: (calls.append("binned"), np.empty((0, 3)))[1])
+    monkeypatch.setattr(registration, "_detect_full", lambda *a, **k: (calls.append("full"), np.empty((0, 3)))[1])
+    detect_stars(np.zeros((2000, 2000), np.float32))  # exactly 4 MP: binned first, full only as the fallback
+    assert calls == ["binned", "full"]
+    calls.clear()
+    detect_stars(np.zeros((1999, 2000), np.float32))
+    assert calls == ["full"]
+
+
 def test_registration_with_binned_detection_recovers_the_transform():
     truth = similarity(0.4, 1.0005, 30.4, -17.8)
     ref, frame = frame_pair(truth)

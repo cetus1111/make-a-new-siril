@@ -28,7 +28,7 @@ _INTERPOLATION = {
 INTERPOLATIONS = tuple(_INTERPOLATION)
 _FOOTPRINT = {"nearest": 0, "linear": 1, "cubic": 2, "lanczos": 4}
 _THRESHOLDS = (80.0, 40.0, 20.0, 10.0, 5.0)
-_BIN_PIXELS = 12_000_000
+_BIN_PIXELS = 4_000_000
 _MIN_BINNED_STARS = 20
 
 
@@ -77,7 +77,9 @@ def detect_stars(
     A hot pixel holds all of it; even a badly undersampled star (FWHM 1.4 px) stays below 0.5.
     bin_factor: candidates are found on an image block-averaged by this factor (4x less data for 2),
     then every center is refined on the full-resolution pixels, so precision is unchanged. Default:
-    2 for images of 12 MP or more, otherwise 1 (off). If fewer than 20 stars are found this way the
+    2 for images of 4 MP or more, otherwise 1 (off): at 6.3 MP (45 colour-camera frames) it cuts
+    detection from 259 to 85 ms per frame, while on a 1.6 MP frame whose stars are only ~1.5 px wide
+    the binned search finds too few stars and only adds time. If fewer than 20 stars are found this way the
     full-resolution search is used instead (sparse fields, or stars too sharp to survive binning).
     """
     data = np.ascontiguousarray(image, dtype=np.float32)
