@@ -26,6 +26,16 @@ def apply_dark_theme(app: QApplication) -> None:
     }
     for role, rgb in roles.items():
         palette.setColor(role, QColor(*rgb))
+    # Without these the Highlight color also paints disabled sliders, so a switched-off control looks live.
+    disabled = {
+        QPalette.ColorRole.WindowText: (110, 110, 110),
+        QPalette.ColorRole.Text: (110, 110, 110),
+        QPalette.ColorRole.ButtonText: (110, 110, 110),
+        QPalette.ColorRole.Highlight: (78, 78, 78),
+        QPalette.ColorRole.HighlightedText: (140, 140, 140),
+    }
+    for role, rgb in disabled.items():
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(*rgb))
     app.setPalette(palette)
 
 

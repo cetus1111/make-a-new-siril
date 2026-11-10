@@ -220,21 +220,70 @@ def test_hover_outside_the_image_or_without_an_image_is_blank(qapp, tmp_path):
     assert window._hover.text() == ""
 
 
-def test_modes_change_the_rendering_and_asinh_enables_its_slider(qapp, tmp_path):
+def test_modes_change_the_rendering(qapp, tmp_path):
     window = ViewerWindow()
     window.open_path(write(tmp_path, sky()))
     auto = window.canvas._levels[0].copy()
     window.mode_box.setCurrentIndex(window.mode_box.findData("linear"))
     window._render()
     linear = window.canvas._levels[0].copy()
-    assert not np.array_equal(auto, linear) and not window.beta_slider.isEnabled()
     window.mode_box.setCurrentIndex(window.mode_box.findData("asinh"))
     window._render()
     asinh = window.canvas._levels[0].copy()
-    assert window.beta_slider.isEnabled() and not np.array_equal(linear, asinh)
-    window.beta_slider.setValue(140)
+    assert not np.array_equal(auto, linear) and not np.array_equal(linear, asinh)
+    window.strength_slider.setValue(140)
     window._render()
     assert not np.array_equal(asinh, window.canvas._levels[0]) and window._beta == pytest.approx(10 ** 2.8)
+
+
+def median_brightness(window):
+    return float(np.median(window.canvas._levels[0]))
+
+
+def test_strength_slider_sets_the_background_brightness_in_auto_mode(qapp, tmp_path):
+    window = ViewerWindow()
+    window.open_path(write(tmp_path, sky()))
+    slider = window.strength_slider
+    assert window._mode == "auto" and slider.isEnabled() and slider.value() == 25
+    assert abs(median_brightness(window) - 0.25 * 255) < 4 and "배경 25%" in window.strength_label.text()
+    slider.setValue(40)
+    window._render()
+    assert abs(median_brightness(window) - 0.40 * 255) < 5 and "배경 40%" in window.strength_label.text()
+    slider.setValue(10)
+    window._render()
+    assert abs(median_brightness(window) - 0.10 * 255) < 4
+
+
+def test_slider_follows_the_mode_and_remembers_each_setting(qapp, tmp_path):
+    window = ViewerWindow()
+    window.open_path(write(tmp_path, sky()))
+    window.strength_slider.setValue(40)
+    window.mode_box.setCurrentIndex(window.mode_box.findData("asinh"))
+    assert window.strength_slider.isEnabled() and window.strength_slider.maximum() == 150
+    assert window.strength_slider.value() == round(50 * np.log10(50)) and "강도 50" in window.strength_label.text()
+    window.strength_slider.setValue(100)
+    assert window._target == pytest.approx(0.40) and window._beta == pytest.approx(100.0)
+    window.mode_box.setCurrentIndex(window.mode_box.findData("linear"))
+    assert not window.strength_slider.isEnabled() and "—" in window.strength_label.text()
+    window.strength_slider.setValue(5)  # ignored while disabled in linear mode
+    assert window._target == pytest.approx(0.40) and window._beta == pytest.approx(100.0)
+    window.mode_box.setCurrentIndex(window.mode_box.findData("auto"))
+    assert window.strength_slider.isEnabled() and window.strength_slider.value() == 40
+    window.histogram._region.setRegion((900.0, 1200.0))  # dragging the histogram leaves auto mode
+    assert window._mode == "linear" and not window.strength_slider.isEnabled()
+
+
+def test_disabled_controls_are_drawn_gray_in_the_dark_theme(qapp):
+    from PySide6.QtGui import QPalette
+
+    from astrokit.gui.app import apply_dark_theme
+
+    apply_dark_theme(qapp)
+    palette = qapp.palette()
+    live = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Highlight)
+    off = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight)
+    assert (off.red(), off.green(), off.blue()) != (live.red(), live.green(), live.blue())
+    assert abs(off.red() - off.blue()) < 10  # gray, not blue
 
 
 def test_dragging_the_histogram_range_switches_auto_to_manual_linear(qapp, tmp_path):
@@ -307,7 +356,6 @@ def test_stretch_changes_are_debounced_into_one_render(qapp, tmp_path):
     window._timer.timeout.disconnect()
     window._timer.timeout.connect(window._render)
     for value in range(10, 20):
-        window.beta_slider.setValue(value)
-        window._schedule_render()
+        window.strength_slider.setValue(value)
     QTest.qWait(120)
     assert len(calls) == 1

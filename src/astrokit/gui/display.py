@@ -87,16 +87,16 @@ def _black_point(channel: ChannelStats) -> float:
     return max(channel.minimum, channel.median + SHADOWS_CLIP * channel.sigma)
 
 
-def auto_stretch_params(stats: Stats, linked: bool = True):
+def auto_stretch_params(stats: Stats, linked: bool = True, target: float = TARGET_BACKGROUND):
     """STF-style automatic stretch: clip the shadows at median - 2.8 sigma, then pick the midtone
-    transfer function so that the median background lands at 25% brightness."""
+    transfer function so that the median background lands at `target` brightness (default 25%)."""
     black, white, midtone = [], [], []
     for channel in _chosen(stats, linked):
         low = _black_point(channel)
         span = channel.maximum - low
         black.append(low)
         white.append(channel.maximum)
-        midtone.append(_mtf_midtone((channel.median - low) / span) if span > 0 else 0.5)
+        midtone.append(_mtf_midtone((channel.median - low) / span, target) if span > 0 else 0.5)
     return np.array(black), np.array(white), np.array(midtone)
 
 

@@ -140,6 +140,7 @@ class ViewerWindow(QMainWindow):
         self._mode = "auto"
         self._manual: tuple[float, float] | None = None
         self._beta = ASINH_DEFAULT
+        self._target = display.TARGET_BACKGROUND
         self._linked = True
         self._flip = True
 
@@ -154,6 +155,7 @@ class ViewerWindow(QMainWindow):
         self._build_status()
         self.canvas.hovered.connect(self._show_hover)
         self.canvas.viewChanged.connect(self._show_zoom)
+        self._sync_strength()
 
     def _build_actions(self) -> None:
         self.open_action = QAction("열기…", self)
@@ -186,15 +188,13 @@ class ViewerWindow(QMainWindow):
             self.mode_box.addItem(label, mode)
         self.mode_box.currentIndexChanged.connect(self._on_mode)
         bar.addWidget(self.mode_box)
-        self.beta_slider = QSlider(Qt.Orientation.Horizontal)
-        self.beta_slider.setRange(0, 150)
-        self.beta_slider.setValue(round(50 * math.log10(ASINH_DEFAULT)))
-        self.beta_slider.setFixedWidth(110)
-        self.beta_slider.setEnabled(False)
-        self.beta_slider.valueChanged.connect(self._on_beta)
-        bar.addWidget(self.beta_slider)
-        self.beta_label = QLabel(f" {ASINH_DEFAULT:.0f} ")
-        bar.addWidget(self.beta_label)
+        self.strength_slider = QSlider(Qt.Orientation.Horizontal)
+        self.strength_slider.setFixedWidth(130)
+        self.strength_slider.valueChanged.connect(self._on_strength)
+        bar.addWidget(self.strength_slider)
+        self.strength_label = QLabel()
+        self.strength_label.setMinimumWidth(90)
+        bar.addWidget(self.strength_label)
         bar.addSeparator()
         self.linked_box = QCheckBox("채널 연동")
         self.linked_box.setChecked(True)
@@ -270,7 +270,7 @@ class ViewerWindow(QMainWindow):
     def _params(self):
         stats = self._stats
         if self._mode == "auto":
-            black, white, midtone = display.auto_stretch_params(stats, self._linked)
+            black, white, midtone = display.auto_stretch_params(stats, self._linked, self._target)
             return black, white, "mtf", midtone
         black, white = display.default_range(stats, self._linked, 99.9 if self._mode == "linear" else 99.99)
         if self._manual is not None:
@@ -292,14 +292,41 @@ class ViewerWindow(QMainWindow):
         self._mode = self.mode_box.itemData(index)
         if self._mode == "auto":
             self._manual = None
-        self.beta_slider.setEnabled(self._mode == "asinh")
+        self._sync_strength()
         self._schedule_render()
 
-    def _on_beta(self, value: int) -> None:
-        self._beta = 10 ** (value / 50)
-        self.beta_label.setText(f" {self._beta:.0f} ")
-        if self._mode == "asinh":
-            self._schedule_render()
+    def _sync_strength(self) -> None:
+        """The slider means something different per mode: background brightness (auto), asinh factor,
+        or nothing (linear: the histogram sets the black and white points)."""
+        slider = self.strength_slider
+        slider.blockSignals(True)
+        if self._mode == "auto":
+            slider.setRange(5, 60)
+            slider.setValue(round(self._target * 100))
+            slider.setToolTip("배경 밝기: 이미지의 배경(중앙값)을 이 밝기로 맞춥니다. 클수록 어두운 부분이 더 밝아집니다")
+        elif self._mode == "asinh":
+            slider.setRange(0, 150)
+            slider.setValue(round(50 * math.log10(self._beta)))
+            slider.setToolTip("asinh 강도: 클수록 어두운 부분이 더 밝아집니다")
+        else:
+            slider.setToolTip("선형 모드는 히스토그램의 검정점·흰점으로 조절합니다")
+        slider.setEnabled(self._mode != "linear")
+        slider.blockSignals(False)
+        self._update_strength_label()
+
+    def _update_strength_label(self) -> None:
+        text = {"auto": f"배경 {round(self._target * 100)}%", "asinh": f"강도 {self._beta:.0f}", "linear": "—"}[self._mode]
+        self.strength_label.setText(f" {text} ")
+
+    def _on_strength(self, value: int) -> None:
+        if self._mode == "auto":
+            self._target = value / 100
+        elif self._mode == "asinh":
+            self._beta = 10 ** (value / 50)
+        else:
+            return
+        self._update_strength_label()
+        self._schedule_render()
 
     def _on_linked(self, checked: bool) -> None:
         self._linked = checked
@@ -318,6 +345,7 @@ class ViewerWindow(QMainWindow):
             self.mode_box.setCurrentIndex(self.mode_box.findData("linear"))
             self.mode_box.blockSignals(False)
             self._mode = "linear"
+            self._sync_strength()
         self._schedule_render()
 
     def _show_hover(self, x: float, y: float) -> None:
