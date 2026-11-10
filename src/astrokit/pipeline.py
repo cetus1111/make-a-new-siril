@@ -7,6 +7,7 @@ Every task takes `progress(stage, done, total, message)` and `should_cancel()`; 
 - `run_pipeline`: masters -> calibrate, register and stack in one pass -> save, without intermediate files.
 - `task_master`, `task_calibrate`, `task_register`, `task_stack`: the same work as separate steps that
   write their results to disk, so any step can be repeated or started from existing files.
+- `task_background`: sky-gradient removal on a finished image (see `astrokit.background`).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from astrokit.background import BackgroundSettings, extract_background
 from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
 from astrokit.io import read_fits, write_fits
 from astrokit.stacking import register_files, stack_aligned, stack_lights
@@ -73,7 +75,7 @@ class PipelineResult:
 
 @dataclass
 class StepResult:
-    kind: str  # "master:bias", "master:dark", "master:flat", "calibrate", "register" or "stack"
+    kind: str  # "master:bias", "master:dark", "master:flat", "calibrate", "register", "stack" or "background"
     outputs: list[Path]
     open_path: Path | None  # the file worth showing in the viewer
     lines: list[str]  # summary for the log
@@ -315,10 +317,54 @@ def task_stack(
                       time.perf_counter() - began)
 
 
+def task_background(
+    source: str | Path,
+    settings: BackgroundSettings,
+    output: str | Path,
+    save_model: bool = False,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Remove the sky gradient from an image file and save the result (and optionally the removed surface)."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve():
+        raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
+    report = _reporter(progress, should_cancel)
+    labels = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장"}
+    began = time.perf_counter()
+    report("sample", 0, 1, labels["sample"])
+    image = read_fits(source)
+    result = extract_background(image.data, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]))
+    report("save", 0, 1, labels["save"])
+    header = image.header.copy()
+    for key in ("BZERO", "BSCALE", "BLANK"):
+        header.remove(key, ignore_missing=True)
+    header["ASKBGE"] = (f"{settings.model} {settings.correction}", "astrokit background extraction")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_fits(output, result.corrected, header)
+    outputs = [output]
+    model_path = None
+    if save_model:
+        model_path = output.with_name(f"{output.stem}_background{output.suffix}")
+        write_fits(model_path, result.background, header)
+        outputs.append(model_path)
+    kind = "다항식 차수 %d" % settings.order if settings.model == "polynomial" else "RBF"
+    lines = [f"✔ 배경 추출: {kind}, {'빼기' if settings.correction == 'subtract' else '나누기'}",
+             f"  배경으로 쓴 칸 {result.used}/{result.total}, 곡면과의 편차 {', '.join(f'{r:.3g}' for r in result.rms)}",
+             f"  유지한 하늘 밝기 {', '.join(f'{s:.6g}' for s in result.sky_level)}", f"  저장: {output}"]
+    if model_path:
+        lines.append(f"  제거한 배경 곡면: {model_path}")
+    if result.used < 0.5 * result.total:
+        lines.append("  ⚠ 절반 넘는 칸이 배경에서 제외되었습니다. 대상이 화면을 많이 차지하면 격자 칸 수를 늘리거나 차수를 낮춰 보세요")
+    return StepResult("background", outputs, output, lines, seconds=time.perf_counter() - began)
+
+
 TASKS = {
     "pipeline": run_pipeline,
     "master": task_master,
     "calibrate": task_calibrate,
     "register": task_register,
     "stack": task_stack,
+    "background": task_background,
 }

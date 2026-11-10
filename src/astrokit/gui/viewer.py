@@ -246,6 +246,8 @@ class ViewerWindow(QMainWindow):
             ("calibrate", "라이트 보정", "라이트에서 마스터 다크(또는 바이어스)를 빼고 마스터 플랫으로 나눠 calibrated 폴더에 저장하고 작업 프레임으로 넘깁니다"),
             ("register", "정렬", "작업 프레임(비어 있으면 라이트)을 별 기준으로 정렬해 registered 폴더에 저장하고 작업 프레임으로 넘깁니다"),
             ("stack", "합성", "작업 프레임(정렬된 프레임)을 합성해 결과 파일로 저장합니다"),
+            None,
+            ("background", "배경 추출", "지금 열려 있는 이미지(없으면 합성 결과)에서 하늘 그라디언트를 제거해 *_bkg.fits로 저장하고 엽니다"),
         ]
         self.step_actions: dict[str, QAction] = {}
         for entry in entries:
@@ -277,7 +279,10 @@ class ViewerWindow(QMainWindow):
 
     def _run_step(self, step: str) -> None:
         self._show_pipeline_panel()
-        self.pipeline_panel.run_step(step)
+        if step == "background":
+            self.pipeline_panel.run_step(step, source=self._path)
+        else:
+            self.pipeline_panel.run_step(step)
 
     def _run_all(self) -> None:
         self._show_pipeline_panel()

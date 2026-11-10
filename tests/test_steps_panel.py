@@ -12,6 +12,7 @@ from synthetic import make_dataset  # noqa: E402
 from test_pipeline_panel import FakeJob, silence, touch  # noqa: E402
 
 import astrokit.gui.pipeline_panel as panel_module  # noqa: E402
+from astrokit.background import BackgroundSettings  # noqa: E402
 from astrokit.gui.pipeline_panel import PipelinePanel, expand  # noqa: E402
 from astrokit.gui.viewer import ViewerWindow  # noqa: E402
 from astrokit.io import write_fits  # noqa: E402
@@ -177,6 +178,54 @@ def test_stack_step_reads_the_work_frames_and_writes_the_named_output(qapp, tmp_
     assert results == [str(output)] and panel.lists["sequence"].paths() == frames
 
 
+def test_background_step_cleans_the_given_image_with_the_panel_settings(qapp, tmp_path, monkeypatch, fake_tasks):
+    calls = silence(monkeypatch)
+    panel = panel_with(tmp_path)
+    image = touch(tmp_path / "in", "m31.fits")[0]
+    panel.bg_model_box.setCurrentIndex(panel.bg_model_box.findData("rbf"))
+    assert not panel.bg_order_spin.isEnabled()  # the order only means something for polynomials
+    panel.bg_model_box.setCurrentIndex(panel.bg_model_box.findData("polynomial"))
+    panel.bg_order_spin.setValue(2)
+    panel.bg_grid_spin.setValue(9)
+    panel.bg_tolerance_spin.setValue(2.0)
+    panel.bg_correction_box.setCurrentIndex(panel.bg_correction_box.findData("divide"))
+    panel.bg_save_model_box.setChecked(True)
+    results = []
+    panel.resultReady.connect(results.append)
+    panel.run_step("background", source=image)
+    job = fake_tasks.instances[0]
+    output = tmp_path / "out" / "m31_bkg.fits"
+    settings = BackgroundSettings(model="polynomial", order=2, grid=9, tolerance=2.0, correction="divide")
+    assert job.task == "background" and job.args == (image, settings, output, True)
+    assert "시작: 배경 추출 — m31.fits" in panel.log.toPlainText() and panel.running
+    job.script = [("progress", "fit", 1, 2, "배경 곡면 계산")]
+    panel._poll()
+    assert "배경 곡면 계산" in panel.status.text() and 0 < panel.progress.value() < 1000
+    job.script = [("done", StepResult("background", [output], output, ["✔ 배경 추출: 다항식 차수 2, 나누기"]))]
+    panel._poll()
+    assert results == [str(output)] and not panel.running and not calls["warning"]
+    assert "✔ 배경 추출" in panel.log.toPlainText()
+
+
+def test_background_step_defaults_to_the_stack_result_and_needs_an_image(qapp, tmp_path, monkeypatch, fake_tasks):
+    calls = silence(monkeypatch)
+    panel = panel_with(tmp_path)
+    panel.run_step("background")
+    assert "배경을 제거할 이미지가 없습니다" in calls["warning"][-1] and not fake_tasks.instances
+    stack = touch(tmp_path / "out", "stack.fits")[0]
+    panel.run_step("background")
+    assert fake_tasks.instances[0].args[0] == stack
+    panel.shutdown()
+    panel.name_edit.setText("stack.fits")
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda parent, title, text, *a: (asked.append(text), QMessageBox.StandardButton.No)[1])
+    touch(tmp_path / "out", "stack_bkg.fits")
+    second = panel_with(tmp_path)
+    second.run_step("background")
+    assert "stack_bkg.fits이(가) 이미 있습니다" in asked[-1] and len(fake_tasks.instances) == 1
+
+
 def test_steps_ask_before_overwriting_and_before_processing_color_lights(qapp, tmp_path, monkeypatch, fake_tasks):
     calls = silence(monkeypatch)
     panel = panel_with(tmp_path, bias=2)
@@ -279,20 +328,23 @@ def test_calibration_menu_comes_after_file_and_view_and_runs_the_steps(qapp, mon
     menu = window.menuBar().actions()[2].menu()
     texts = [a.text() for a in menu.actions() if not a.isSeparator()]
     assert texts == ["마스터 바이어스 만들기", "마스터 다크 만들기", "마스터 플랫 만들기", "라이트 보정", "정렬", "합성",
-                     "한 번에 실행…", "작업 취소"]
+                     "배경 추출", "한 번에 실행…", "작업 취소"]
     assert all(a.statusTip() for a in menu.actions() if not a.isSeparator() and a.text() != "작업 취소")
     separators = [a.isSeparator() for a in menu.actions()]
-    assert separators == [False, False, False, True, False, False, False, True, False, True, False]
+    assert separators == [False, False, False, True, False, False, False, True, False, True, False, True, False]
     ran = []
-    monkeypatch.setattr(window.pipeline_panel, "run_step", lambda step: ran.append(step))
-    monkeypatch.setattr(window.pipeline_panel, "start", lambda: ran.append("all"))
+    monkeypatch.setattr(window.pipeline_panel, "run_step", lambda step, source=None: ran.append((step, source)))
+    monkeypatch.setattr(window.pipeline_panel, "start", lambda: ran.append(("all", None)))
     for step in ("bias", "dark", "flat", "calibrate", "register", "stack"):
         window.pipeline_dock.hide()
         window.step_actions[step].trigger()
-        assert ran[-1] == step and not window.pipeline_dock.isHidden()
+        assert ran[-1] == (step, None) and not window.pipeline_dock.isHidden()
+    window._path = Path("opened.fits")
+    window.step_actions["background"].trigger()
+    assert ran[-1] == ("background", Path("opened.fits"))  # the image on screen is the one that gets cleaned
     window.pipeline_dock.hide()
     window.all_action.trigger()
-    assert ran[-1] == "all" and not window.pipeline_dock.isHidden() and len(ran) == 7
+    assert ran[-1] == ("all", None) and not window.pipeline_dock.isHidden() and len(ran) == 8
 
 
 def test_menu_is_locked_while_a_job_runs_and_offers_cancel(qapp, tmp_path, monkeypatch, fake_tasks):
