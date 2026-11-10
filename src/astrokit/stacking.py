@@ -101,6 +101,8 @@ def stack_lights(
     method / sigma_low / sigma_high / iterations / auto_winsorize: as in `combine_frames`.
     Frames whose stars cannot be matched are skipped and listed in `StackResult.failed`.
     Pixels no frame covers are NaN; `coverage` counts the frames averaged at each pixel.
+    progress: called as progress("analyze" | "stack", done, total); an exception it raises (e.g. to
+    cancel) aborts the stack and propagates, after at most a few frames still being analysed.
     workers: threads for reading and warping; star detection uses at most 4 at a time (it needs
     several hundred MB per frame at 26 MP), so pass workers=1 on a low-memory machine.
     """
@@ -147,11 +149,18 @@ def stack_lights(
 
     failed: list[tuple[Path, str]] = []
     with ThreadPoolExecutor(min(workers, _ANALYSIS_WORKERS)) as pool:
+        futures = [pool.submit(analyze, i) for i in range(len(paths))]
         analysis = []
-        for i, result in enumerate(pool.map(analyze, range(len(paths)))):
-            analysis.append(result)
-            if progress:
-                progress("analyze", i + 1, len(paths))
+        try:
+            for i, future in enumerate(futures):
+                analysis.append(future.result())
+                if progress:
+                    progress("analyze", i + 1, len(paths))
+        except BaseException:
+            # a raising progress callback means "cancel": drop the queued frames instead of analysing them
+            for future in futures:
+                future.cancel()
+            raise
 
     candidates = [i for i, a in enumerate(analysis) if a[0] is not None and len(a[0]) >= MIN_STARS]
     if reference is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
 from PySide6.QtGui import QColor, QPalette
@@ -42,6 +43,7 @@ def apply_dark_theme(app: QApplication) -> None:
 def main(argv: list[str] | None = None) -> int:
     from astrokit.gui.viewer import ViewerWindow
 
+    multiprocessing.freeze_support()  # needed once the app is frozen into an .exe
     argv = sys.argv if argv is None else argv
     app = QApplication.instance() or QApplication(argv)
     apply_dark_theme(app)

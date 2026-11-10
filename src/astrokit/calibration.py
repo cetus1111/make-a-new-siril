@@ -340,6 +340,7 @@ def combine_frames(
     max_strip_bytes: int = 256_000_000,
     workers: int | None = None,
     auto_winsorize: bool = True,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> MasterFrame:
     """Combine same-sized FITS frames into one float32 image.
 
@@ -352,6 +353,8 @@ def combine_frames(
     normalize: scale every frame to the same brightness after `subtract` (for flats).
     reject_outlier_frames: drop frames whose overall brightness is far from the others.
     workers: threads used to read and convert frames (default: one per CPU core, at most one per frame).
+    progress: called as progress("combine", rows_done, total_rows) after every strip; an exception it
+    raises (e.g. to cancel) aborts the combination and propagates.
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
@@ -410,6 +413,8 @@ def combine_frames(
             else:
                 res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
             out[..., y0:y1, :] = res.reshape(shape[:-2] + (y1 - y0, w))
+            if progress:
+                progress("combine", y1, h)
 
     header = used[0].header.copy()
     _strip_scaling(header)

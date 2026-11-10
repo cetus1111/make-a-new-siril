@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
+from astrokit.gui.pipeline_panel import PipelinePanel
 from astrokit.io import read_fits
 
 FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
@@ -223,6 +224,14 @@ class ViewerWindow(QMainWindow):
         self.resizeDocks([self.histogram_dock], [330], Qt.Orientation.Horizontal)
         self.splitDockWidget(self.histogram_dock, self.header_dock, Qt.Orientation.Vertical)
 
+        self.pipeline_panel = PipelinePanel()
+        self.pipeline_panel.resultReady.connect(self.open_path)
+        self.pipeline_dock = QDockWidget("보정·정렬·합성", self)
+        self.pipeline_dock.setWidget(self.pipeline_panel)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.pipeline_dock)
+        self.view_menu.addAction(self.pipeline_dock.toggleViewAction())
+        self.resizeDocks([self.pipeline_dock], [390], Qt.Orientation.Horizontal)
+
     def _build_status(self) -> None:
         self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")
         self._hover = QLabel("")
@@ -372,3 +381,12 @@ class ViewerWindow(QMainWindow):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
         if paths:
             self.open_path(paths[0])
+
+    def closeEvent(self, event) -> None:
+        if self.pipeline_panel.running and QMessageBox.question(
+            self, "작업 중", "보정·정렬·합성이 진행 중입니다. 취소하고 닫을까요?",
+        ) != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+        self.pipeline_panel.shutdown()
+        super().closeEvent(event)
