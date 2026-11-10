@@ -170,25 +170,32 @@ def _clip_mean(stack, low, high, iterations, winsorized):
         keep = np.empty(n, np.bool_)
         tmp = np.empty(n, np.float64)
         for x in range(w):
+            nv = 0
             for i in range(n):
-                vals[i] = stack[i, y, x]
-                keep[i] = True
-            count = n
+                v = stack[i, y, x]
+                if v == v:
+                    vals[nv] = v
+                    keep[nv] = True
+                    nv += 1
+            if nv == 0:
+                out[y, x] = np.nan
+                continue
+            count = nv
             center = 0.0
             for _ in range(iterations):
                 if count < 3:
                     break
                 m = 0
-                for i in range(n):
+                for i in range(nv):
                     if keep[i]:
                         tmp[m] = vals[i]
                         m += 1
                 center = _sort_median(tmp, m)
-                sigma = _spread(vals, keep, n, count, center, winsorized)
+                sigma = _spread(vals, keep, nv, count, center, winsorized)
                 lo = center - low * sigma
                 hi = center + high * sigma
                 changed = False
-                for i in range(n):
+                for i in range(nv):
                     if keep[i] and (vals[i] < lo or vals[i] > hi):
                         keep[i] = False
                         count -= 1
@@ -199,7 +206,7 @@ def _clip_mean(stack, low, high, iterations, winsorized):
                 out[y, x] = center
                 continue
             total = 0.0
-            for i in range(n):
+            for i in range(nv):
                 if keep[i]:
                     total += vals[i]
             out[y, x] = total / count
@@ -219,52 +226,59 @@ def _sigma_clip_fast(stack, low, high, iterations):
     """
     n, h, w = stack.shape
     out = np.empty((h, w), np.float32)
-    kk = (n - 1) // 2
     for y in prange(h):
         vals = np.empty(n, np.float64)
         s1 = np.empty(n + 1, np.float64)
         s2 = np.empty(n + 1, np.float64)
         for x in range(w):
+            nv = 0
             for i in range(n):
-                vals[i] = stack[i, y, x]
-            if n >= 3:
+                v = stack[i, y, x]
+                if v == v:
+                    vals[nv] = v
+                    nv += 1
+            if nv == 0:
+                out[y, x] = np.nan
+                continue
+            if nv >= 3:
+                kk = (nv - 1) // 2
                 total = 0.0
                 mn = vals[0]
                 mx = vals[0]
-                for i in range(n):
+                for i in range(nv):
                     v = vals[i]
                     total += v
                     mn = min(mn, v)
                     mx = max(mx, v)
-                mean = total / n
+                mean = total / nv
                 ss = 0.0
-                for i in range(n):
+                for i in range(nv):
                     d = vals[i] - mean
                     ss += d * d
                 if ss == 0.0:
                     out[y, x] = mean
                     continue
-                sigma0 = math.sqrt(ss / (n - 1))
+                sigma0 = math.sqrt(ss / (nv - 1))
                 margin = 1e-9 * (abs(mn) + abs(mx) + sigma0 + 1.0)
                 lo_lim = mx - high * sigma0 + margin
                 hi_lim = mn + low * sigma0 - margin
                 below = 0
                 above = 0
-                for i in range(n):
+                for i in range(nv):
                     below += vals[i] < lo_lim
                     above += vals[i] > hi_lim
                 if below <= kk and above <= kk:
                     out[y, x] = mean
                     continue
-            shift = _sort_median(vals, n)
+            shift = _sort_median(vals, nv)
             s1[0] = 0.0
             s2[0] = 0.0
-            for i in range(n):
+            for i in range(nv):
                 d = vals[i] - shift
                 s1[i + 1] = s1[i] + d
                 s2[i + 1] = s2[i] + d * d
             lo = 0
-            hi = n
+            hi = nv
             center = shift
             for _ in range(iterations):
                 m = hi - lo

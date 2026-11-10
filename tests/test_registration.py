@@ -8,7 +8,9 @@ from astrokit.registration import (
     _apply,
     detect_stars,
     estimate_registration,
+    source_rows,
     warp_image,
+    warp_rows,
 )
 
 SHAPE = (800, 1200)
@@ -191,6 +193,32 @@ def test_planar_warp_matches_per_channel_and_output_shape():
     assert both.shape == (3, 40, 60) and both.dtype == np.float32
     for c in range(3):
         np.testing.assert_array_equal(both[c], warp_image(img[c], matrix, shape=(40, 60)))
+
+
+@pytest.mark.parametrize("interpolation", ["nearest", "linear", "cubic", "lanczos"])
+@pytest.mark.parametrize("matrix", [
+    similarity(0.4, 1.0003, 7.3, -11.6),
+    similarity(-1.2, 1.0, -40.5, 25.2),
+    np.array([[1.001, 0.0008, -3.2], [-0.0006, 0.9995, 9.9], [2e-6, -1e-6, 1.0]]),
+])
+def test_warp_rows_equals_the_same_rows_of_the_full_warp(matrix, interpolation):
+    img = np.random.default_rng(6).random((200, 160)).astype(np.float32)
+    full = warp_image(img, matrix, interpolation=interpolation)
+    # OpenCV quantizes source coordinates to 1/1024 px for linear and cubic, so a shifted strip origin
+    # can round differently: differences stay below 1e-4 of the data range (values here are in 0..1).
+    atol = 1e-4 if interpolation in ("linear", "cubic") else 1e-6
+    for y0, y1 in ((0, 37), (37, 120), (120, 200), (190, 200), (0, 200)):
+        start, stop = source_rows(matrix, img.shape, y0, y1, interpolation)
+        part = warp_rows(img[start:stop], start, img.shape, matrix, y0, y1, interpolation=interpolation)
+        np.testing.assert_allclose(part, full[y0:y1], rtol=1e-6, atol=atol, equal_nan=True)
+
+
+def test_warp_rows_handles_strips_outside_the_source():
+    img = np.random.default_rng(7).random((100, 80)).astype(np.float32)
+    far = similarity(0.0, 1.0, 0.0, 500.0)
+    start, stop = source_rows(far, img.shape, 0, 20)
+    assert stop == start
+    assert np.isnan(warp_rows(img[start:stop], start, img.shape, far, 0, 20)).all()
 
 
 def test_homography_warp_path():

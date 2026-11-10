@@ -87,6 +87,28 @@ def test_fast_sigma_clip_matches_reference_kernel(n, low, high):
             rtol=1e-6, atol=1e-4)
 
 
+@pytest.mark.parametrize("winsorized", [False, True])
+def test_clipping_kernels_ignore_nan_like_a_shorter_stack(winsorized):
+    n = 12
+    stack = RNG.normal(500, 12, (n, 8, 10)).astype(np.float32)
+    stack[RNG.integers(0, n, 20), RNG.integers(0, 8, 20), RNG.integers(0, 10, 20)] += 3000
+    stack[RNG.random(stack.shape) < 0.3] = np.nan
+    stack[:, 0, 0] = np.nan
+    stack[1:, 0, 1] = np.nan
+    fast = _sigma_clip_fast if not winsorized else None
+    got = fast(stack, 3.0, 3.0, 10) if fast else _clip_mean(stack, 3.0, 3.0, 10, True)
+    reference = _clip_mean(stack, 3.0, 3.0, 10, winsorized)
+    np.testing.assert_allclose(got, reference, rtol=1e-6, atol=1e-4, equal_nan=True)
+    assert np.isnan(got[0, 0]) and got[0, 1] == stack[0, 0, 1]
+    for y in range(8):
+        for x in range(10):
+            valid = stack[:, y, x][~np.isnan(stack[:, y, x])]
+            if len(valid) == 0:
+                continue
+            expected = _clip_mean(valid.reshape(-1, 1, 1), 3.0, 3.0, 10, winsorized)[0, 0]
+            assert got[y, x] == pytest.approx(expected, rel=1e-6, abs=1e-4)
+
+
 def test_clipping_leaves_clean_gaussian_data_almost_untouched(tmp_path):
     frames = noisy(np.full(SHAPE, 500.0, np.float32), 9, sigma=10.0)
     paths = write_frames(tmp_path, frames)

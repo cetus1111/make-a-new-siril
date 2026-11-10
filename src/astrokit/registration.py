@@ -25,6 +25,7 @@ _INTERPOLATION = {
 }
 
 
+INTERPOLATIONS = tuple(_INTERPOLATION)
 _FOOTPRINT = {"nearest": 0, "linear": 1, "cubic": 2, "lanczos": 4}
 _THRESHOLDS = (80.0, 40.0, 20.0, 10.0, 5.0)
 
@@ -179,22 +180,88 @@ def warp_image(
     image = np.asarray(image)
     planes = image if image.ndim == 3 else image[None]
     h, w = shape or planes.shape[-2:]
-    perspective = not np.allclose(matrix[2], [0.0, 0.0, 1.0])
-
-    def resample(src: np.ndarray, flags: int) -> np.ndarray:
-        kwargs = dict(flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        if perspective:
-            return cv2.warpPerspective(src, matrix, (w, h), **kwargs)
-        return cv2.warpAffine(src, matrix[:2], (w, h), **kwargs)
-
-    margin = _FOOTPRINT[interpolation]
-    inside = np.ones(planes.shape[-2:], np.uint8)
-    if margin:
-        inside[:margin], inside[-margin:], inside[:, :margin], inside[:, -margin:] = 0, 0, 0, 0
-    invalid = resample(inside, cv2.INTER_NEAREST) == 0
-
+    invalid = _invalid_mask(planes.shape[-2:], matrix, (w, h), _FOOTPRINT[interpolation])
     out = np.empty((planes.shape[0], h, w), np.float32)
     for c in range(planes.shape[0]):
-        out[c] = resample(np.ascontiguousarray(planes[c], dtype=np.float32), _INTERPOLATION[interpolation])
+        out[c] = _resample(np.ascontiguousarray(planes[c], dtype=np.float32), matrix, (w, h), _INTERPOLATION[interpolation])
         out[c][invalid] = fill
     return out if image.ndim == 3 else out[0]
+
+
+def _resample(src: np.ndarray, matrix: np.ndarray, size: tuple[int, int], flags: int) -> np.ndarray:
+    kwargs = dict(flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+    if not np.allclose(matrix[2], [0.0, 0.0, 1.0]):
+        return cv2.warpPerspective(src, matrix, size, **kwargs)
+    return cv2.warpAffine(src, matrix[:2], size, **kwargs)
+
+
+def _invalid_mask(
+    source_shape: tuple[int, int],
+    matrix: np.ndarray,
+    size: tuple[int, int],
+    margin: int,
+    *,
+    top_edge: bool = True,
+    bottom_edge: bool = True,
+) -> np.ndarray:
+    """Output pixels whose interpolation footprint is not fully inside the source (true edges only)."""
+    inside = np.ones(source_shape, np.uint8)
+    if margin:
+        inside[:, :margin] = 0
+        inside[:, -margin:] = 0
+        if top_edge:
+            inside[:margin] = 0
+        if bottom_edge:
+            inside[-margin:] = 0
+    return _resample(inside, matrix, size, cv2.INTER_NEAREST) == 0
+
+
+def _shift_y(dy: float) -> np.ndarray:
+    matrix = np.eye(3)
+    matrix[1, 2] = dy
+    return matrix
+
+
+def source_rows(
+    matrix: np.ndarray, frame_shape: tuple[int, int], y0: int, y1: int, interpolation: str = "lanczos"
+) -> tuple[int, int]:
+    """Rows [start, stop) of the frame needed to compute output rows y0..y1 with `warp_rows`."""
+    h, w = frame_shape
+    corners = np.array([[0, y0], [w - 1, y0], [0, y1 - 1], [w - 1, y1 - 1]], dtype=float)
+    ys = _apply(np.linalg.inv(matrix), corners)[:, 1]
+    margin = _FOOTPRINT[interpolation] + 1
+    start = max(0, int(math.floor(ys.min())) - margin)
+    stop = min(h, int(math.ceil(ys.max())) + margin + 1)
+    return start, max(start, stop)
+
+
+def warp_rows(
+    slab: np.ndarray,
+    slab_y0: int,
+    frame_shape: tuple[int, int],
+    matrix: np.ndarray,
+    y0: int,
+    y1: int,
+    *,
+    interpolation: str = "lanczos",
+    fill: float = float("nan"),
+) -> np.ndarray:
+    """Output rows y0..y1 of `warp_image(frame, matrix)`, computed from only a slab of the frame.
+
+    `slab` holds frame rows slab_y0 .. slab_y0 + len(slab), which must cover `source_rows(...)`. The
+    result equals the same rows of the full warp, so a large image can be warped strip by strip.
+    """
+    if interpolation not in _INTERPOLATION:
+        raise ValueError(f"interpolation must be one of {tuple(_INTERPOLATION)}")
+    h, w = frame_shape
+    size = (w, y1 - y0)
+    if len(slab) == 0:
+        return np.full((y1 - y0, w), fill, np.float32)
+    local = _shift_y(-y0) @ matrix @ _shift_y(slab_y0)
+    invalid = _invalid_mask(
+        slab.shape, local, size, _FOOTPRINT[interpolation],
+        top_edge=slab_y0 == 0, bottom_edge=slab_y0 + len(slab) == h,
+    )
+    out = _resample(np.ascontiguousarray(slab, dtype=np.float32), local, size, _INTERPOLATION[interpolation])
+    out[invalid] = fill
+    return out
