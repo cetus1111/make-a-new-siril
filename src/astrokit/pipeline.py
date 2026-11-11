@@ -21,6 +21,7 @@ import numpy as np
 
 from astrokit.background import BackgroundSettings, extract_background
 from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
+from astrokit.colour import ColourSettings, balance_colour
 from astrokit.io import read_fits, write_fits
 from astrokit.stacking import register_files, stack_aligned, stack_lights
 
@@ -364,6 +365,43 @@ def task_background(
     return StepResult("background", outputs, output, lines, seconds=time.perf_counter() - began)
 
 
+def task_colour(
+    source: str | Path,
+    settings: ColourSettings,
+    output: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Neutralize the sky and/or white-balance a linear RGB image file and save the result."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve():
+        raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
+    report = _reporter(progress, should_cancel)
+    labels = {"sky": "하늘 밝기 측정", "stars": "별 색 측정", "apply": "색 보정", "save": "저장"}
+    began = time.perf_counter()
+    report("sky", 0, 1, labels["sky"])
+    image = read_fits(source)
+    if image.data.ndim != 3 or image.data.shape[0] != 3:
+        raise ValueError(f"{source.name}은(는) 컬러(RGB 3채널) 이미지가 아닙니다. 컬러 카메라 원본을 합성한 결과에 쓰세요")
+    result = balance_colour(image.data, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]))
+    report("save", 0, 1, labels["save"])
+    header = image.header.copy()
+    for key in ("BZERO", "BSCALE", "BLANK"):
+        header.remove(key, ignore_missing=True)
+    steps = " + ".join(name for name, on in (("neutralize", settings.neutralize), ("white balance", settings.white_balance)) if on)
+    header["HISTORY"] = f"astrokit colour balance: {steps}; gains R,G,B = " + ", ".join(f"{g:.4f}" for g in result.gains)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_fits(output, result.corrected, header)
+    lines = [f"✔ 컬러 보정: {'하늘 중립화' if settings.neutralize else ''}{' + ' if settings.neutralize and settings.white_balance else ''}"
+             f"{'화이트밸런스' if settings.white_balance else ''}",
+             f"  보정 전 하늘 밝기 R,G,B = {', '.join(f'{s:.6g}' for s in result.sky)}"]
+    if settings.white_balance:
+        lines.append(f"  별 {result.stars}개 기준 배율 R,G,B = {', '.join(f'{g:.3f}' for g in result.gains)} (평균적인 별이 흰색이 되도록)")
+    lines.append(f"  저장: {output}")
+    return StepResult("colour", [output], output, lines, seconds=time.perf_counter() - began)
+
+
 TASKS = {
     "pipeline": run_pipeline,
     "master": task_master,
@@ -371,4 +409,5 @@ TASKS = {
     "register": task_register,
     "stack": task_stack,
     "background": task_background,
+    "colour": task_colour,
 }

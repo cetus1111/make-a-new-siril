@@ -9,7 +9,8 @@ from test_pipeline_panel import silence, touch  # noqa: E402
 
 import astrokit.gui.background_panel as panel_module  # noqa: E402
 from astrokit.background import BackgroundSettings  # noqa: E402
-from astrokit.gui.background_panel import BackgroundPanel, output_for  # noqa: E402
+from astrokit.colour import ColourSettings  # noqa: E402
+from astrokit.gui.background_panel import BackgroundPanel, colour_output_for, output_for  # noqa: E402
 from astrokit.gui.library_panel import LibraryPanel  # noqa: E402
 from astrokit.gui.viewer import ViewerWindow  # noqa: E402
 from astrokit.io import write_fits  # noqa: E402
@@ -183,7 +184,7 @@ def test_the_library_and_background_menus_follow_the_calibration_menu(qapp):
     assert [a.text() for a in window.menuBar().actions()] == ["파일", "보기", "보정", "라이브러리", "배경 추출"]
     library, background = (window.menuBar().actions()[i].menu() for i in (3, 4))
     assert [a.text() for a in library.actions()] == ["라이브러리에 저장", "라이브러리 보기"]
-    assert [a.text() for a in background.actions() if not a.isSeparator()] == ["선택한 이미지 배경 추출", "작업 취소"]
+    assert [a.text() for a in background.actions() if not a.isSeparator()] == ["선택한 이미지 배경 추출", "선택한 이미지 컬러 보정", "작업 취소"]
     assert all(a.statusTip() for m in (library, background) for a in m.actions() if not a.isSeparator() and a.text() != "작업 취소")
     # the library and the background settings are separate panels, each with its own dock and View-menu toggle
     assert window.library_dock.widget() is window.library_panel and window.background_dock.widget() is window.background_panel
@@ -271,3 +272,36 @@ def test_the_real_task_cleans_an_image_from_the_library_end_to_end(qapp, tmp_pat
     assert not panel.running and output.exists() and opened == [str(output)]
     assert panel.library.images() == [source, output]
     panel.shutdown()
+
+
+def test_colour_balance_runs_on_the_selected_image_with_its_own_settings(qapp, tmp_path, monkeypatch, fake_tasks):
+    silence(monkeypatch)
+    panel = make_panel(tmp_path)
+    image = touch(tmp_path / "out", "stack.fits")[0]
+    panel.library.add_image(image)
+    assert colour_output_for(image) == tmp_path / "out" / "stack_color.fits"
+    panel.white_box.setChecked(False)
+    opened = []
+    panel.resultReady.connect(opened.append)
+    panel.run_colour()
+    job = fake_tasks.instances[0]
+    output = tmp_path / "out" / "stack_color.fits"
+    assert job.task == "colour" and job.args == (image, ColourSettings(neutralize=True, white_balance=False), output) and job.started
+    assert panel.running and "시작: 컬러 보정 — stack.fits" in panel.log.toPlainText()
+    job.script = [("progress", "stars", 0, 1, "별 색 측정")]
+    panel._poll()
+    assert "별 색 측정" in panel.status.text() and panel.progress.value() == round(1000 * 25 / 100)
+    job.script = [("done", StepResult("colour", [output], output, ["✔ 컬러 보정"]))]
+    touch(tmp_path / "out", "stack_color.fits")
+    panel._poll()
+    assert not panel.running and opened == [str(output)] and panel.library.images() == [image, output]
+
+
+def test_colour_balance_needs_at_least_one_step(qapp, tmp_path, monkeypatch, fake_tasks):
+    calls = silence(monkeypatch)
+    panel = make_panel(tmp_path)
+    panel.library.add_image(touch(tmp_path / "out", "stack.fits")[0])
+    panel.neutralize_box.setChecked(False)
+    panel.white_box.setChecked(False)
+    panel.run_colour()
+    assert not fake_tasks.instances and calls["warning"]

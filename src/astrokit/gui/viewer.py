@@ -312,10 +312,14 @@ class ViewerWindow(QMainWindow):
         self.bg_run_action = QAction("선택한 이미지 배경 추출", self)
         self.bg_run_action.setStatusTip("라이브러리에서 고른 이미지의 하늘 그라디언트를 제거해 *_bkg.fits로 저장하고 라이브러리에 추가합니다")
         self.bg_run_action.triggered.connect(self._run_background)
+        self.colour_run_action = QAction("선택한 이미지 컬러 보정", self)
+        self.colour_run_action.setStatusTip("컬러(RGB) 이미지의 초록 치우침을 없앱니다: 하늘을 회색으로, 평균적인 별을 흰색으로 맞춰 *_color.fits로 저장합니다")
+        self.colour_run_action.triggered.connect(self._run_colour)
         self.bg_cancel_action = QAction("작업 취소", self)
         self.bg_cancel_action.setEnabled(False)
         self.bg_cancel_action.triggered.connect(self.background_panel.cancel)
         menu.addAction(self.bg_run_action)
+        menu.addAction(self.colour_run_action)
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
 
@@ -330,6 +334,10 @@ class ViewerWindow(QMainWindow):
     def _run_background(self) -> None:
         self._show_background_panel()
         self.background_panel.run()
+
+    def _run_colour(self) -> None:
+        self._show_background_panel()
+        self.background_panel.run_colour()
 
     def _add_open_image(self) -> None:
         if self._path is None:
@@ -357,6 +365,7 @@ class ViewerWindow(QMainWindow):
             action.setEnabled(not pipeline and not background)
         self.cancel_action.setEnabled(pipeline)
         self.bg_run_action.setEnabled(not pipeline and not background)
+        self.colour_run_action.setEnabled(not pipeline and not background)
         self.bg_cancel_action.setEnabled(background)
         self.pipeline_panel.set_blocked(background)
         self.background_panel.set_blocked(pipeline)

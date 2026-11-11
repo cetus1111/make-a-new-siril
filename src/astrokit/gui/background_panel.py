@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from astrokit.background import BackgroundSettings
+from astrokit.colour import ColourSettings
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import TaskJob, prepare_worker
@@ -36,12 +37,18 @@ from astrokit.pipeline import StepResult
 
 MODELS = [("다항식", "polynomial"), ("RBF (국소 변화 추종)", "rbf")]
 CORRECTIONS = [("빼기 (빛 공해·달빛)", "subtract"), ("나누기 (비네팅)", "divide")]
-STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장"}
+STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장",
+                "sky": "하늘 밝기 측정", "stars": "별 색 측정"}
 STAGE_WEIGHTS = {"sample": 35, "fit": 10, "apply": 35, "save": 20}
+COLOUR_WEIGHTS = {"sky": 25, "stars": 25, "apply": 30, "save": 20}
 
 
 def output_for(source: Path) -> Path:
     return source.with_name(f"{source.stem}_bkg.fits")
+
+
+def colour_output_for(source: Path) -> Path:
+    return source.with_name(f"{source.stem}_color.fits")
 
 
 class BackgroundPanel(QWidget):
@@ -64,6 +71,9 @@ class BackgroundPanel(QWidget):
         self.target_label.setWordWrap(True)
         self.run_button = QPushButton("선택한 이미지 배경 추출")
         self.run_button.clicked.connect(self.run)
+        self.colour_button = QPushButton("선택한 이미지 컬러 보정")
+        self.colour_button.setToolTip("컬러(RGB) 합성 결과의 초록 치우침을 없앱니다: 하늘을 회색으로, 별을 흰색으로 맞춥니다")
+        self.colour_button.clicked.connect(self.run_colour)
         self.cancel_button = QPushButton("취소")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel)
@@ -85,6 +95,8 @@ class BackgroundPanel(QWidget):
         layout.addWidget(self.target_label)
         layout.addWidget(self._build_settings())
         layout.addLayout(run_row)
+        layout.addWidget(self._build_colour_settings())
+        layout.addWidget(self.colour_button)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         layout.addWidget(self.log, 1)
@@ -133,6 +145,23 @@ class BackgroundPanel(QWidget):
         form.addRow("", self.save_model_box)
         return box
 
+    def _build_colour_settings(self) -> QGroupBox:
+        box = QGroupBox("컬러 보정 (RGB 이미지)")
+        layout = QVBoxLayout(box)
+        self.neutralize_box = QCheckBox("하늘 중립화 (빈 하늘을 회색으로)")
+        self.neutralize_box.setChecked(True)
+        self.neutralize_box.setToolTip("채널마다 하늘 밝기를 초록 채널 수준으로 맞춥니다. 빛 공해의 색 치우침이 사라집니다")
+        self.white_box = QCheckBox("화이트밸런스 (평균적인 별을 흰색으로)")
+        self.white_box.setChecked(True)
+        self.white_box.setToolTip("빨강·파랑에 배율을 곱해 별들의 중간 색이 흰색이 되게 합니다.\n"
+                                  "별 목록과의 정밀한 비교(측광 색 보정)는 아니므로 색 취향에 맞게 이후에 조절하세요")
+        layout.addWidget(self.neutralize_box)
+        layout.addWidget(self.white_box)
+        return box
+
+    def colour_settings(self) -> ColourSettings:
+        return ColourSettings(neutralize=self.neutralize_box.isChecked(), white_balance=self.white_box.isChecked())
+
     def background_settings(self) -> BackgroundSettings:
         return BackgroundSettings(
             model=self.model_box.currentData(),
@@ -164,36 +193,62 @@ class BackgroundPanel(QWidget):
         target = self.library.selected_path()
         self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
         self.target_label.setToolTip(str(target) if target else "")
-        self.run_button.setEnabled(not self.running and not self._blocked and target is not None)
+        idle = not self.running and not self._blocked and target is not None
+        self.run_button.setEnabled(idle)
+        self.colour_button.setEnabled(idle)
         self.cancel_button.setEnabled(self.running)
         self.library.set_locked(self.running)
 
     def _warn(self, text: str) -> None:
         QMessageBox.warning(self, "시작할 수 없음", text)
 
-    def run(self) -> None:
-        """Clean the selected library image."""
+    def _source(self, what: str) -> Path | None:
+        """The selected library image if a job can start on it, else None (after telling the user why)."""
         if self.running or self._blocked:
-            return
+            return None
         source = self.library.selected_path()
         if source is None:
-            self._warn("라이브러리에서 배경을 제거할 이미지를 고르세요.\n합성 결과는 자동으로 들어오고, 다른 파일은 '추가…'로 넣을 수 있습니다.")
-            return
+            self._warn(f"라이브러리에서 {what}할 이미지를 고르세요.\n합성 결과는 자동으로 들어오고, 다른 파일은 '추가…'로 넣을 수 있습니다.")
+            return None
         if not source.is_file():
             self._warn(f"{source.name} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
             self.library.remove_selected()
+            return None
+        return source
+
+    def run(self) -> None:
+        """Clean the selected library image."""
+        source = self._source("배경을 제거")
+        if source is None:
             return
         output = output_for(source)
         save_model = self.save_model_box.isChecked()
         targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
+        self._launch("배경 추출", source, targets, "background",
+                     (source, self.background_settings(), output, save_model), STAGE_WEIGHTS)
+
+    def run_colour(self) -> None:
+        """Colour-balance the selected library image (it must be RGB)."""
+        source = self._source("컬러 보정")
+        if source is None:
+            return
+        settings = self.colour_settings()
+        if not (settings.neutralize or settings.white_balance):
+            self._warn("하늘 중립화나 화이트밸런스 중 하나는 선택하세요.")
+            return
+        output = colour_output_for(source)
+        self._launch("컬러 보정", source, [output], "colour", (source, settings, output), COLOUR_WEIGHTS)
+
+    def _launch(self, title: str, source: Path, targets: list[Path], task: str, args: tuple, weights: dict) -> None:
         existing = [p for p in targets if p.exists()]
         if existing and QMessageBox.question(self, "덮어쓰기", f"{existing[0].name}이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
             return
         self.log.clear()
-        self._log(f"시작: 배경 추출 — {source.name}")
+        self._log(f"시작: {title} — {source.name}")
+        self._weights = dict(weights)
         self._stage = ""
         self._started = time.monotonic()
-        self._job = TaskJob("background", (source, self.background_settings(), output, save_model))
+        self._job = TaskJob(task, args)
         self._job.start()
         self.progress.setValue(0)
         self.status.setText("작업 프로세스를 준비하는 중…")
