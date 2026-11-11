@@ -174,6 +174,33 @@ def test_method_selection_and_header(tmp_path):
     assert header["NCOMBINE"] == 10 and "BZERO" not in header and "astrokit stack" in str(header["HISTORY"])
 
 
+def _with_exposure(paths, exposures):
+    from astropy.io import fits
+
+    for path, exposure in zip(paths, exposures):
+        with fits.open(path, mode="update") as hdul:
+            if exposure is not None:
+                hdul[0].header["EXPTIME"] = exposure
+
+
+def test_header_records_total_exposure_and_frame_count(tmp_path):
+    from astrokit.stacking import stack_aligned
+
+    paths, *_ = make_frames(tmp_path, 10)
+    _with_exposure(paths, [20.0] * 10)
+    for header in (stack_lights(paths, reference=5).header, stack_aligned(paths, reference=5).header):
+        assert header["STACKCNT"] == 10 and header["NCOMBINE"] == 10
+        assert header["EXPTIME"] == pytest.approx(200.0) and header["LIVETIME"] == pytest.approx(200.0)
+
+
+def test_header_without_exposure_does_not_invent_one(tmp_path):
+    paths, *_ = make_frames(tmp_path, 10)
+    _with_exposure(paths, [20.0] * 9 + [None])  # one frame has no exposure: a partial sum would be wrong
+    header = stack_lights(paths, reference=5).header
+    assert header["STACKCNT"] == 10
+    assert "EXPTIME" not in header and "LIVETIME" not in header
+
+
 def test_progress_and_argument_validation(tmp_path):
     paths, *_ = make_frames(tmp_path, 6)
     seen = []

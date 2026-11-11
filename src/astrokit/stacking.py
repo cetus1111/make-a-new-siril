@@ -52,6 +52,30 @@ _WRITE_WORKERS = 3
 Progress = Callable[[str, int, int], None]
 
 
+def _record_exposure(header: fits.Header, readers, used: Sequence[int]) -> None:
+    """Describe the stack in its header: frame count, and total exposure when every frame states one.
+
+    The header is copied from the reference frame, so its EXPTIME would otherwise claim a single frame's
+    exposure for an image that holds many. Without an exposure in every frame the keyword is left out
+    rather than misreported.
+    """
+    header["STACKCNT"] = (len(used), "number of frames in the stack")
+    exposures = []
+    for i in used:
+        value = readers[i].header.get("EXPTIME", readers[i].header.get("EXPOSURE"))
+        try:
+            exposures.append(float(value))
+        except (TypeError, ValueError):
+            exposures = []
+            break
+    for key in ("EXPTIME", "EXPOSURE", "LIVETIME"):
+        header.remove(key, ignore_missing=True)
+    if exposures:
+        total = float(sum(exposures))
+        header["EXPTIME"] = (total, "[s] total exposure of the stacked frames")
+        header["LIVETIME"] = (total, "[s] total exposure of the stacked frames")
+
+
 @dataclass
 class StackResult:
     data: np.ndarray
@@ -294,6 +318,7 @@ def stack_lights(
     header = readers[reference].header.copy()
     _strip_scaling(header)
     header["NCOMBINE"] = (n, "number of frames combined")
+    _record_exposure(header, readers, used)
     header["HISTORY"] = (
         f"astrokit stack method={effective} frames={n}/{len(paths)} registration={model} "
         f"interpolation={interpolation} normalize={normalize}"
@@ -421,5 +446,6 @@ def stack_aligned(
     for key in ("ASKLOC", "ASKSCL"):  # they describe the reference frame, not the stack
         header.remove(key, ignore_missing=True)
     header["NCOMBINE"] = (n, "number of frames combined")
+    _record_exposure(header, readers, usable)
     header["HISTORY"] = f"astrokit stack of aligned frames method={effective} frames={n}/{len(paths)} normalize={normalize}"
     return StackResult(out, coverage, header, effective, reference, [paths[i] for i in usable], [], failed)
