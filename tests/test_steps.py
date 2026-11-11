@@ -95,7 +95,7 @@ def test_register_files_reports_failures_reference_choice_and_progress(data, tmp
     assert {s for s, _, _ in stages} == {"analyze", "register"} and stages[-1] == ("register", 5, 5)
     with pytest.raises(RegistrationError):
         register_files(data["lights"][:5] + [noise], tmp_path / "out2", reference=5)
-    with pytest.raises(ValueError, match="mono"):
+    with pytest.raises(ValueError, match="usable stars"):
         cube = tmp_path / "cube.fits"
         write_fits(cube, np.zeros((3,) + SHAPE, np.uint16))
         register_files([cube], tmp_path / "out3")

@@ -201,9 +201,20 @@ def test_steps_ask_before_overwriting_and_before_processing_color_lights(qapp, t
     asked = []
     monkeypatch.setattr(QMessageBox, "question",
                         lambda parent, title, text, *a: (asked.append(text), QMessageBox.StandardButton.No)[1])
+    before = len(fake_tasks.instances)
     color.run_step("calibrate")
     color.run_step("register")
-    assert len(asked) == 2 and all("BAYERPAT=GRBG" in text for text in asked) and len(fake_tasks.instances) == 1
+    assert not asked and len(fake_tasks.instances) == before + 1  # colour processing is on: nothing to ask, the first step ran
+    color.shutdown()
+
+    mono = panel_with(tmp_path / "mono")
+    mono.add_files("light", [bayer])
+    mono.add_files("light", touch(tmp_path / "raw", "Light_third.fits"))
+    mono.set_master("dark", tmp_path / "master_dark.fits")
+    mono.bayer_box.setCurrentIndex(mono.bayer_box.findData("off"))  # stacking a mosaic as mono needs a confirmation
+    mono.run_step("calibrate")
+    mono.run_step("register")
+    assert len(asked) == 2 and all("BAYERPAT=GRBG" in text for text in asked)
 
 
 def test_one_pass_run_loads_masters_for_kinds_without_frames(qapp, tmp_path, monkeypatch, fake_jobs):

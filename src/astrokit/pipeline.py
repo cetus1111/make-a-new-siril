@@ -54,6 +54,7 @@ class PipelineSettings:
     model: str = "similarity"
     interpolation: str = "lanczos"
     normalize: bool = True
+    bayer: str = "auto"  # colour cameras: "auto" (BAYERPAT header), "off" (stack as mono) or RGGB/GRBG/GBRG/BGGR
     reference: int | None = None
     save_masters: bool = True
     workers: int | None = None
@@ -116,6 +117,8 @@ def _build_master(kind: str, paths, settings: PipelineSettings, report, **extra)
     label = KIND_LABELS[kind]
     report(kind, 0, 1, f"{label} 합성 중 ({len(paths)}장)")
     builder = make_master_flat if kind == "flat" else combine_frames
+    if kind == "flat":  # a mosaic flat keeps the lights' colour balance only if each CFA phase is normalized alone
+        extra.setdefault("equalize_cfa", {"auto": None, "off": False}.get(str(settings.bayer).lower(), True))
     return builder([Path(p) for p in paths],
                    progress=lambda _s, done, total: report(kind, done, total, f"{label} 합성 중"),
                    **_clip_options(settings), **extra)
@@ -169,7 +172,7 @@ def run_pipeline(
     result = stack_lights(
         inputs.lights, dark=dark, bias=bias, flat=flat,
         reference=settings.reference, model=settings.model, interpolation=settings.interpolation,
-        normalize=settings.normalize,
+        normalize=settings.normalize, bayer=settings.bayer,
         progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
         **_clip_options(settings),
     )
@@ -279,7 +282,8 @@ def task_register(
     folder = Path(output_dir) / "registered"
     result = register_files(
         frames, folder, reference=settings.reference, model=settings.model, interpolation=settings.interpolation,
-        workers=settings.workers, progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
+        workers=settings.workers, bayer=settings.bayer,
+        progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
     )
     lines = [f"✔ 정렬: {len(result.outputs)}/{len(frames)}장 저장 (기준 프레임 #{result.reference + 1})", f"  저장: {folder}"]
     lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
@@ -311,7 +315,7 @@ def task_stack(
     report("save", 0, 1, "저장 중")
     write_fits(output, result.data, result.header)
     lines = [f"✔ 합성: {len(result.used)}/{len(frames)}장 ({METHOD_LABELS.get(result.method, result.method)})",
-             f"  크기 {result.data.shape[1]}×{result.data.shape[0]}", f"  저장: {output}"]
+             f"  크기 {result.data.shape[-1]}×{result.data.shape[-2]}" + (" (컬러 RGB)" if result.data.ndim == 3 else ""), f"  저장: {output}"]
     lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
     return StepResult("stack", [output], output, lines, [(p.name, r) for p, r in result.failed],
                       time.perf_counter() - began)

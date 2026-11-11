@@ -432,9 +432,35 @@ def make_master_dark(paths: Sequence[str | Path], **kwargs) -> MasterFrame:
     return combine_frames(paths, **kwargs)
 
 
-def make_master_flat(paths: Sequence[str | Path], *, bias: np.ndarray | None = None, **kwargs) -> MasterFrame:
-    """Master flat normalized to mean 1; pixels below FLAT_FLOOR are set to 1 (left uncorrected)."""
+def make_master_flat(
+    paths: Sequence[str | Path],
+    *,
+    bias: np.ndarray | None = None,
+    equalize_cfa: bool | None = None,
+    **kwargs,
+) -> MasterFrame:
+    """Master flat normalized to mean 1; pixels below FLAT_FLOOR are set to 1 (left uncorrected).
+
+    equalize_cfa: normalize each of the four pixel phases of a colour-camera mosaic (red, two greens,
+    blue) to mean 1 on its own. The flat lamp's colour makes the red, green and blue pixels read
+    differently; dividing by a flat that keeps that difference would rescale the colour channels of
+    every light, not just remove vignetting and dust. None (default) does this when the frames carry a
+    BAYERPAT header.
+    """
     result = combine_frames(paths, subtract=bias, normalize=True, **kwargs)
+    if equalize_cfa is None:
+        equalize_cfa = bool(result.header.get("BAYERPAT")) and result.data.ndim == 2
+    if equalize_cfa:
+        if result.data.ndim != 2:
+            raise ValueError("equalize_cfa needs a 2D mosaic")
+        for py in (0, 1):
+            for px in (0, 1):
+                phase = result.data[py::2, px::2]
+                level = float(phase.mean(dtype=np.float64))
+                if level <= 0:
+                    raise ValueError("master flat has a non-positive mean; was the bias/dark-flat subtracted correctly?")
+                phase /= level
+        result.header["HISTORY"] = "astrokit flat: each CFA phase normalized to mean 1"
     mean = float(result.data.mean(dtype=np.float64))
     if mean <= 0:
         raise ValueError("master flat has a non-positive mean; was the bias/dark-flat subtracted correctly?")

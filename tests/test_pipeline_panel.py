@@ -186,21 +186,38 @@ def test_start_needs_lights_and_an_output_folder(qapp, tmp_path, monkeypatch, fa
     assert calls["warning"][-1] == "저장할 폴더를 정하세요." and not fake_jobs.instances and not panel.running
 
 
-def test_start_asks_before_overwriting_and_before_processing_color_frames(qapp, tmp_path, monkeypatch, fake_jobs):
+def test_color_frames_are_processed_as_color_unless_that_is_turned_off(qapp, tmp_path, monkeypatch, fake_jobs):
     calls = silence(monkeypatch)
     panel = ready_panel(tmp_path, ("light",))
     bayer = tmp_path / "raw" / "Light_bayer.fits"
     write_fits(bayer, np.zeros((8, 8), np.uint16), {"BAYERPAT": "RGGB"})
     panel.lists["light"].clear_all()
     panel.add_files("light", [bayer])
+    assert panel.settings().bayer == "auto"
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: (calls["question"].append(text), QMessageBox.StandardButton.Yes)[1])
+    panel.start()  # default: debayered, no question
+    assert not calls["question"] and len(fake_jobs.instances) == 1 and panel.running
+    panel.shutdown()
+
+    other = ready_panel(tmp_path / "off", ("light",))
+    other.lists["light"].clear_all()
+    other.add_files("light", [bayer])
+    other.bayer_box.setCurrentIndex(other.bayer_box.findData("off"))
+    assert other.settings().bayer == "off"
     answers = iter([QMessageBox.StandardButton.No])
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: (calls["question"].append(text), next(answers))[1])
-    panel.start()
-    assert "BAYERPAT=RGGB" in calls["question"][0] and not fake_jobs.instances
+    other.start()  # colour processing is off: warn that the mosaic would be stacked as mono
+    assert "BAYERPAT=RGGB" in calls["question"][0] and len(fake_jobs.instances) == 1
+    other.bayer_box.setCurrentIndex(other.bayer_box.findData("GBRG"))
+    assert other.settings().bayer == "GBRG"
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: (calls["question"].append(text), QMessageBox.StandardButton.Yes)[1])
-    panel.start()
-    assert len(fake_jobs.instances) == 1 and panel.running
-    panel.shutdown()
+    other.start()
+    assert len(fake_jobs.instances) == 2
+    other.shutdown()
+
+
+def test_start_asks_before_overwriting(qapp, tmp_path, monkeypatch, fake_jobs):
+    silence(monkeypatch)
 
     existing = tmp_path / "out" / "stack.fits"
     existing.parent.mkdir(parents=True, exist_ok=True)
@@ -209,10 +226,11 @@ def test_start_asks_before_overwriting_and_before_processing_color_frames(qapp, 
     other.folder_edit.setText(str(existing.parent))
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: QMessageBox.StandardButton.No)
     other.start()
-    assert len(fake_jobs.instances) == 1
+    assert len(fake_jobs.instances) == 0
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: QMessageBox.StandardButton.Yes)
     other.start()
-    assert len(fake_jobs.instances) == 2
+    assert len(fake_jobs.instances) == 1
+    other.shutdown()
 
 
 def make_result(output, **kwargs):

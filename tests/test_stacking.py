@@ -218,5 +218,9 @@ def test_progress_and_argument_validation(tmp_path):
         stack_lights(paths, dark=np.zeros((5, 5), np.float32))
     cube = tmp_path / "cube.fits"
     write_fits(cube, np.zeros((3,) + SHAPE, np.uint16))
-    with pytest.raises(ValueError, match="mono"):
+    with pytest.raises(ValueError, match="usable stars"):  # a colour cube is accepted, but this one is empty
         stack_lights([cube])
+    with pytest.raises(ValueError, match="calibrate the mosaics"):
+        stack_lights([cube], dark=np.zeros(SHAPE, np.float32))
+    with pytest.raises(ValueError, match="Bayer pattern"):
+        stack_lights([cube], bayer="RGGB")

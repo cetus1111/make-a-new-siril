@@ -55,6 +55,8 @@ LIST_TITLES = {**KIND_TITLES, "sequence": "작업 프레임"}
 METHODS = [("시그마 클리핑", "sigma"), ("윈저라이즈드 시그마", "winsorized"), ("평균", "mean"), ("중앙값", "median")]
 MODELS = [("이동만", "shift"), ("이동 + 회전 + 배율 (닮음)", "similarity"), ("어파인", "affine"), ("호모그래피", "homography")]
 INTERPOLATIONS = [("란초스 (고품질)", "lanczos"), ("3차", "cubic"), ("선형", "linear")]
+BAYER_CHOICES = [("자동 (헤더의 BAYERPAT)", "auto"), ("끄기 (모노로 처리)", "off"),
+                 ("RGGB", "RGGB"), ("GRBG", "GRBG"), ("GBRG", "GBRG"), ("BGGR", "BGGR")]
 STAGE_LABELS = {"bias": "마스터 바이어스", "dark": "마스터 다크", "flat": "마스터 플랫", "calibrate": "라이트 보정",
                 "analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장", "stack": "합성", "save": "저장"}
 STAGE_WEIGHTS = {"bias": 5, "dark": 10, "flat": 10, "analyze": 35, "stack": 35, "save": 5}
@@ -301,6 +303,11 @@ class PipelinePanel(QWidget):
         self.interp_box = self._combo(INTERPOLATIONS)
         self.normalize_box = QCheckBox("밝기 정규화 (밤새 하늘 밝기 변화 보정)")
         self.normalize_box.setChecked(True)
+        self.bayer_box = self._combo(BAYER_CHOICES, default="auto")
+        self.bayer_box.setToolTip(
+            "컬러 카메라(OSC) 원본은 보정 후 디베이어해서 R·G·B로 정렬·합성합니다.\n"
+            "자동: 파일 헤더의 BAYERPAT을 읽습니다. 끄기: 모노로 처리합니다(모자이크 패턴이 남음).\n"
+            "색이 이상하게 나오면(빨강·파랑이 뒤바뀜) 다른 배열을 직접 고르세요.")
         self.reference_spin = QSpinBox()
         self.reference_spin.setRange(0, 9999)
         self.reference_spin.setSpecialValueText("자동 (가운데)")
@@ -311,6 +318,7 @@ class PipelinePanel(QWidget):
         form.addRow("정렬 방식", self.model_box)
         form.addRow("보간", self.interp_box)
         form.addRow("", self.normalize_box)
+        form.addRow("컬러 (Bayer)", self.bayer_box)
         form.addRow("기준 프레임", self.reference_spin)
         return box
 
@@ -391,6 +399,7 @@ class PipelinePanel(QWidget):
             model=self.model_box.currentData(),
             interpolation=self.interp_box.currentData(),
             normalize=self.normalize_box.isChecked(),
+            bayer=self.bayer_box.currentData(),
             reference=self.reference_spin.value() - 1 if self.reference_spin.value() else None,
             save_masters=self.masters_box.isChecked(),
         )
@@ -450,6 +459,9 @@ class PipelinePanel(QWidget):
         QMessageBox.warning(self, "시작할 수 없음", text)
 
     def _confirm_mono(self, frame: Path) -> bool:
+        """Colour-camera frames are debayered unless the user turned that off; ask only in that case."""
+        if self.bayer_box.currentData() != "off":
+            return True
         try:
             bayer = fits.getheader(frame).get("BAYERPAT")
         except Exception:
@@ -458,8 +470,8 @@ class PipelinePanel(QWidget):
             return True
         return QMessageBox.question(
             self, "컬러(Bayer) 프레임",
-            f"{frame.name}에 BAYERPAT={bayer} 헤더가 있어 컬러 카메라 원본으로 보입니다.\n"
-            "이 버전은 모노 전용이라 모자이크 패턴이 있는 채로 처리되어 결과가 흐려질 수 있습니다.\n\n계속할까요?",
+            f"{frame.name}에 BAYERPAT={bayer} 헤더가 있어 컬러 카메라 원본으로 보이지만 컬러 처리가 꺼져 있습니다.\n"
+            "모노로 처리하면 모자이크 패턴이 남고 색 정보가 사라집니다.\n\n계속할까요?",
         ) == QMessageBox.StandardButton.Yes
 
     def _confirm_overwrite(self, targets: list[Path]) -> bool:
@@ -638,7 +650,7 @@ class PipelinePanel(QWidget):
         method = METHOD_LABELS.get(result.method, result.method)
         stages = " / ".join(f"{STAGE_LABELS.get(k, k)} {v:.1f}" for k, v in result.seconds.items() if k != "total")
         self._log(f"✔ 완료: {result.frames_used}/{result.frames_total}장 합성 ({method}, 기준 프레임 #{result.reference + 1})")
-        self._log(f"  크기 {result.shape[1]}×{result.shape[0]}, 소요 {result.seconds['total']:.1f}초 ({stages})")
+        self._log(f"  크기 {result.shape[-1]}×{result.shape[-2]}{' (컬러 RGB)' if len(result.shape) == 3 else ''}, 소요 {result.seconds['total']:.1f}초 ({stages})")
         for name, reason in result.failed:
             self._log(f"  제외: {name} — {reason}")
         for stage, names in result.rejected.items():

@@ -1,4 +1,8 @@
-"""Registration and stacking of mono frames: calibrate, register, normalize, reject outliers, average.
+"""Registration and stacking of mono and colour frames: calibrate, (debayer,) register, normalize, reject outliers, average.
+
+Mono frames are 2D. One-shot-colour mosaics (`bayer="auto"` or a pattern name) are calibrated as
+mosaics, debayered (`astrokit.debayer`), registered by their green plane and then handled as three
+planes that share one transform; planar (C, H, W) files can be registered and stacked too.
 
 Three entry points share the same building blocks:
 
@@ -33,6 +37,7 @@ from astrokit.calibration import (
     _sigma_clip_fast,
     _strip_scaling,
 )
+from astrokit.debayer import bayer_pattern, debayer, shift_pattern
 from astrokit.io import write_fits
 from astrokit.registration import (
     INTERPOLATIONS,
@@ -123,19 +128,48 @@ def _check_options(method: str, model: str | None, interpolation: str | None) ->
         raise ValueError(f"interpolation must be one of {INTERPOLATIONS}")
 
 
-def _open_frames(paths: Sequence[str | Path], who: str, workers: int | None):
+@dataclass
+class _Frames:
+    """The input frames of one run: readers, geometry and how a frame becomes planes.
+
+    channels is 1 for mono frames and 3 for colour, either mosaics that are debayered on the fly
+    (`pattern` is set) or planar (C, H, W) files.
+    """
+
+    paths: list[Path]
+    readers: list[_FrameReader]
+    shape: tuple[int, int]  # (height, width) of one plane
+    channels: int
+    pattern: str | None
+    workers: int
+
+    @property
+    def detect_plane(self) -> int:
+        """The plane the stars are searched in: green for colour (it has the most signal), else the only one."""
+        return min(1, self.channels - 1)
+
+
+def _open_frames(paths: Sequence[str | Path], who: str, workers: int | None, bayer: str | None = None) -> _Frames:
+    """Open the frames. `bayer` is None (monochrome), "auto" (from each header's BAYERPAT) or a pattern name."""
     paths = [Path(p) for p in paths]
     if not paths:
         raise ValueError("no frames given")
     workers = max(1, min(len(paths), os.cpu_count() or 4) if workers is None else workers)
     readers = [_FrameReader(p) for p in paths]
-    shape = readers[0].shape
-    if len(shape) != 2:
-        raise ValueError(f"{who} handles mono (2D) frames only")
+    first = readers[0]
+    if len(first.shape) == 3:
+        channels, pattern = first.shape[0], None
+        if bayer not in (None, "auto", "off"):
+            raise ValueError(f"{who}: {first.path.name} is already a colour (3D) image, it has no Bayer pattern to apply")
+    elif len(first.shape) == 2:
+        pattern = bayer_pattern(first.header, bayer)
+        channels = 3 if pattern else 1
+    else:
+        raise ValueError(f"{who} needs 2D or (C, H, W) frames, {first.path.name} has shape {first.shape}")
     for r in readers:
-        if r.shape != shape:
-            raise ValueError(f"{r.path.name} has shape {r.shape}, expected {shape}")
-    return paths, readers, shape, workers
+        if r.shape != first.shape:
+            raise ValueError(f"{r.path.name} has shape {r.shape}, expected {first.shape}")
+    return _Frames(paths, readers, tuple(first.shape[-2:]), channels, pattern, workers)
 
 
 def _calibrator(shape, dark, bias, flat) -> Callable[[np.ndarray, int, int], None]:
@@ -154,31 +188,69 @@ def _calibrator(shape, dark, bias, flat) -> Callable[[np.ndarray, int, int], Non
     return calibrate
 
 
-def _analyze_frames(readers, calibrate, *, workers: int, max_stars: int, detect: bool, progress: Progress | None):
-    """Pass 1: per frame (stars | None, background level, noise, error message), calibrated before measuring."""
-    h, w = readers[0].shape
+_DEBAYER_MARGIN = 2  # rows each side that the 5x5 demosaic filter needs
+_DEBAYER_MIN_ROWS = 6
+
+
+def _read_planes(frames: _Frames, i: int, calibrate, y0: int, y1: int) -> np.ndarray:
+    """Rows y0..y1 of frame i as calibrated float32 planes (C, y1 - y0, W).
+
+    A mosaic is calibrated first (dark and flat belong to the sensor's pixels) and then debayered from
+    a slab that extends 2 rows past the strip, so the strip is identical to the same rows of the
+    whole-frame result.
+    """
+    h, w = frames.shape
+    reader = frames.readers[i]
+    rows = y1 - y0
+    if rows <= 0:
+        return np.empty((frames.channels, 0, w), np.float32)
+    if len(reader.shape) == 3:
+        raw = np.empty((reader.shape[0] * rows, w), np.float32)
+        reader.rows_into(y0, y1, raw)
+        return raw.reshape(reader.shape[0], rows, w)
+    if frames.pattern is None:
+        slab = np.empty((rows, w), np.float32)
+        reader.rows_into(y0, y1, slab)
+        calibrate(slab, y0, y1)
+        return slab[None]
+    a = max(0, y0 - _DEBAYER_MARGIN)
+    b = min(h, y1 + _DEBAYER_MARGIN)
+    if b - a < _DEBAYER_MIN_ROWS:  # tiny strips: widen the slab (the extra rows are cropped away again)
+        a, b = max(0, min(a, h - _DEBAYER_MIN_ROWS)), min(h, max(b, _DEBAYER_MIN_ROWS))
+    slab = np.empty((b - a, w), np.float32)
+    reader.rows_into(a, b, slab)
+    calibrate(slab, a, b)
+    planes = debayer(slab, shift_pattern(frames.pattern, a % 2))
+    return planes[:, y0 - a:y0 - a + rows]
+
+
+def _analyze_frames(frames: _Frames, calibrate, *, max_stars: int, detect: bool, progress: Progress | None):
+    """Pass 1: per frame (stars | None, background level per plane, noise per plane, error message).
+
+    The frame is calibrated (and debayered) before measuring; stars are searched in one plane.
+    A colour frame keeps three planes in memory per worker, so pass `workers` low for huge frames.
+    """
+    h, w = frames.shape
 
     def analyze(i: int):
         try:
-            data = np.empty((h, w), np.float32)
-            readers[i].rows_into(0, h, data)
+            planes = _read_planes(frames, i, calibrate, 0, h)
         except (ValueError, OSError) as error:
-            return None, 0.0, 0.0, str(error)
-        calibrate(data, 0, h)
-        if not np.isfinite(data[::4, ::4]).any():
-            return None, 0.0, 0.0, "the frame has no valid pixels"
-        location, scale = _background_stats(data)
-        stars = detect_stars(data, max_stars=max_stars) if detect else np.empty((0, 3))
-        return stars, location, scale, ""
+            return None, np.zeros(frames.channels), np.zeros(frames.channels), str(error)
+        if not np.isfinite(planes[:, ::4, ::4]).any():
+            return None, np.zeros(frames.channels), np.zeros(frames.channels), "the frame has no valid pixels"
+        stats = np.array([_background_stats(plane) for plane in planes])
+        stars = detect_stars(planes[frames.detect_plane], max_stars=max_stars) if detect else np.empty((0, 3))
+        return stars, stats[:, 0], stats[:, 1], ""
 
-    with ThreadPoolExecutor(min(workers, _ANALYSIS_WORKERS)) as pool:
-        futures = [pool.submit(analyze, i) for i in range(len(readers))]
+    with ThreadPoolExecutor(min(frames.workers, _ANALYSIS_WORKERS)) as pool:
+        futures = [pool.submit(analyze, i) for i in range(len(frames.readers))]
         analysis = []
         try:
             for i, future in enumerate(futures):
                 analysis.append(future.result())
                 if progress:
-                    progress("analyze", i + 1, len(readers))
+                    progress("analyze", i + 1, len(frames.readers))
         except BaseException:
             # a raising progress callback means "cancel": drop the queued frames instead of analysing them
             for future in futures:
@@ -217,33 +289,74 @@ def _effective_method(method: str, auto_winsorize: bool, n: int) -> str:
     return "winsorized" if method == "sigma" and auto_winsorize and n < SIGMA_MIN_FRAMES else method
 
 
-def _combine_strips(shape, n, fetch, *, effective, sigma_low, sigma_high, iterations, max_strip_bytes, workers,
-                    progress: Progress | None):
-    """Pass 2: build the stack in horizontal strips. `fetch(k, y0, y1, dest)` fills dest (rows, W) with
-    frame k's rows y0..y1 in output geometry (NaN where it has no data)."""
+def _normalizer(analysis, used: Sequence[int], reference: int, normalize: bool):
+    """Per frame k (index into `used`): a function matching its planes' level and noise to the reference's."""
+    ref_location, ref_scale = analysis[reference][1], analysis[reference][2]
+    steps = []
+    for i in used:
+        location, scale = analysis[i][1], analysis[i][2]
+        gain = np.divide(ref_scale, scale, out=np.ones_like(ref_scale), where=scale > 0) if normalize else None
+        steps.append((location.astype(np.float32)[:, None, None],
+                      None if gain is None else gain.astype(np.float32)[:, None, None]))
+    ref = ref_location.astype(np.float32)[:, None, None]
+
+    def apply(k: int, planes: np.ndarray) -> None:
+        if not normalize or not planes.shape[1]:
+            return
+        location, gain = steps[k]
+        planes -= location
+        planes *= gain
+        planes += ref
+
+    return apply
+
+
+def _combine_strips(shape, n, channels, fetch, *, effective, sigma_low, sigma_high, iterations, max_strip_bytes,
+                    workers, progress: Progress | None):
+    """Pass 2: build the stack in horizontal strips, one colour plane at a time.
+
+    `fetch(k, y0, y1, dest)` fills dest (channels, rows, W) with frame k's rows y0..y1 in output
+    geometry (NaN where it has no data). Returns the stack (channels, H, W) and, per pixel, the number
+    of frames that had data (all planes share it).
+    """
     h, w = shape
-    rows_per_strip = max(1, min(h, max_strip_bytes // (n * w * 4)))
-    buffer = np.empty(n * rows_per_strip * w, np.float32)
-    out = np.empty(shape, np.float32)
+    rows_per_strip = max(1, min(h, max_strip_bytes // (n * channels * w * 4)))
+    buffer = np.empty(channels * n * rows_per_strip * w, np.float32)
+    out = np.empty((channels, h, w), np.float32)
     coverage = np.empty(shape, np.uint16)
     with ThreadPoolExecutor(workers) as pool:
         for y0 in range(0, h, rows_per_strip):
             y1 = min(h, y0 + rows_per_strip)
-            stack = buffer[: n * (y1 - y0) * w].reshape(n, y1 - y0, w)
-            list(pool.map(lambda k: fetch(k, y0, y1, stack[k]), range(n)))
-            if effective == "sigma":
-                res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
-            elif effective == "winsorized":
-                res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
-            else:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    res = np.nanmean(stack, axis=0) if effective == "mean" else np.nanmedian(stack, axis=0)
-            out[y0:y1] = res
-            coverage[y0:y1] = np.count_nonzero(~np.isnan(stack), axis=0)
+            strip = buffer[: channels * n * (y1 - y0) * w].reshape(channels, n, y1 - y0, w)
+            list(pool.map(lambda k: fetch(k, y0, y1, strip[:, k]), range(n)))
+            for c in range(channels):
+                stack = strip[c]
+                if effective == "sigma":
+                    res = _sigma_clip_fast(stack, float(sigma_low), float(sigma_high), int(iterations))
+                elif effective == "winsorized":
+                    res = _clip_mean(stack, float(sigma_low), float(sigma_high), int(iterations), True)
+                else:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        res = np.nanmean(stack, axis=0) if effective == "mean" else np.nanmedian(stack, axis=0)
+                out[c, y0:y1] = res
+                if c == 0:
+                    coverage[y0:y1] = np.count_nonzero(~np.isnan(stack), axis=0)
             if progress:
                 progress("stack", y1, h)
     return out, coverage
+
+
+def _output_header(reference_header: fits.Header, frames: _Frames) -> fits.Header:
+    """The reference frame's header, made to describe the stack (no scaling keywords, no mosaic pattern)."""
+    header = reference_header.copy()
+    _strip_scaling(header)
+    if frames.channels > 1:
+        for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF"):
+            header.remove(key, ignore_missing=True)
+    if frames.channels == 3:
+        header["CTYPE3"] = ("RGB", "planes are red, green, blue")
+    return header
 
 
 def stack_lights(
@@ -264,67 +377,72 @@ def stack_lights(
     max_stars: int = 200,
     max_strip_bytes: int = 256_000_000,
     workers: int | None = None,
+    bayer: str | None = None,
     progress: Progress | None = None,
 ) -> StackResult:
-    """Stack mono light frames (2D FITS) into the geometry of a reference frame.
+    """Stack light frames (2D mosaics/mono, or colour (C, H, W) files) into the geometry of a reference frame.
 
     dark/bias/flat: master frames applied as `(frame - dark) / flat` (bias only if no dark).
     reference: index of the reference frame; default is the middle one among frames with enough stars.
-    normalize: match every frame's background level and noise to the reference (additive plus scaling)
-    before rejection; without it a slowly changing sky level makes clipping reject values systematically.
+    normalize: match every frame's background level and noise to the reference (additive plus scaling),
+    separately for each colour plane, before rejection; without it a slowly changing sky level makes
+    clipping reject values systematically.
     method / sigma_low / sigma_high / iterations / auto_winsorize: as in `combine_frames`.
+    bayer: None stacks 2D frames as monochrome. "auto" or a pattern name (RGGB, GRBG, GBRG, BGGR)
+    treats them as one-shot-colour mosaics: each is calibrated, debayered, registered by its green
+    plane and stacked per colour, giving a (3, H, W) result.
     Frames whose stars cannot be matched are skipped and listed in `StackResult.failed`.
     Pixels no frame covers are NaN; `coverage` counts the frames averaged at each pixel.
     progress: called as progress("analyze" | "stack", done, total); an exception it raises (e.g. to
     cancel) aborts the stack and propagates, after at most a few frames still being analysed.
     workers: threads for reading and warping; star detection uses at most 4 at a time (it needs
-    several hundred MB per frame at 26 MP), so pass workers=1 on a low-memory machine.
+    several hundred MB per frame at 26 MP, more for colour), so pass workers=1 on a low-memory machine.
     """
     _check_options(method, model, interpolation)
-    paths, readers, shape, workers = _open_frames(paths, "stack_lights", workers)
+    frames = _open_frames(paths, "stack_lights", workers, bayer)
+    shape, channels = frames.shape, frames.channels
+    if len(frames.readers[0].shape) == 3 and any(m is not None for m in (dark, bias, flat)):
+        raise ValueError("colour (3D) frames are not calibrated here: calibrate the mosaics before debayering")
     calibrate = _calibrator(shape, dark, bias, flat)
-    w = shape[1]
 
-    analysis = _analyze_frames(readers, calibrate, workers=workers, max_stars=max_stars, detect=True, progress=progress)
-    reference, registrations, failed = _register(analysis, paths, reference, model)
-    ref_location, ref_scale = analysis[reference][1], analysis[reference][2]
+    analysis = _analyze_frames(frames, calibrate, max_stars=max_stars, detect=True, progress=progress)
+    reference, registrations, failed = _register(analysis, frames.paths, reference, model)
 
     used = sorted(registrations)
     n = len(used)
     effective = _effective_method(method, auto_winsorize, n)
-    offsets = [(analysis[i][1], analysis[i][2]) for i in used]
-    gains = [ref_scale / s if normalize and s > 0 else 1.0 for _, s in offsets]
+    match_level = _normalizer(analysis, used, reference, normalize)
 
     def fetch(k: int, y0: int, y1: int, dest: np.ndarray) -> None:
         i = used[k]
         matrix = None if i == reference else registrations[i].matrix
         start, stop = (y0, y1) if matrix is None else source_rows(matrix, shape, y0, y1, interpolation)
-        slab = np.empty((stop - start, w), np.float32)
-        if len(slab):
-            readers[i].rows_into(start, stop, slab)
-            calibrate(slab, start, stop)
-            if normalize:
-                slab -= offsets[k][0]
-                slab *= gains[k]
-                slab += ref_location
+        planes = _read_planes(frames, i, calibrate, start, stop)
+        match_level(k, planes)
         if matrix is None:
-            dest[...] = slab
+            dest[...] = planes
         else:
-            dest[...] = warp_rows(slab, start, shape, matrix, y0, y1, interpolation=interpolation)
+            for c in range(channels):
+                dest[c] = warp_rows(planes[c], start, shape, matrix, y0, y1, interpolation=interpolation)
 
-    out, coverage = _combine_strips(shape, n, fetch, effective=effective, sigma_low=sigma_low, sigma_high=sigma_high,
-                                    iterations=iterations, max_strip_bytes=max_strip_bytes, workers=workers,
-                                    progress=progress)
-    header = readers[reference].header.copy()
-    _strip_scaling(header)
+    out, coverage = _combine_strips(shape, n, channels, fetch, effective=effective, sigma_low=sigma_low,
+                                    sigma_high=sigma_high, iterations=iterations, max_strip_bytes=max_strip_bytes,
+                                    workers=frames.workers, progress=progress)
+    header = _output_header(frames.readers[reference].header, frames)
     header["NCOMBINE"] = (n, "number of frames combined")
-    _record_exposure(header, readers, used)
+    _record_exposure(header, frames.readers, used)
+    colour = f" debayer={frames.pattern}" if frames.pattern else ""
     header["HISTORY"] = (
-        f"astrokit stack method={effective} frames={n}/{len(paths)} registration={model} "
-        f"interpolation={interpolation} normalize={normalize}"
+        f"astrokit stack method={effective} frames={n}/{len(frames.paths)} registration={model} "
+        f"interpolation={interpolation} normalize={normalize}{colour}"
     )
-    return StackResult(out, coverage, header, effective, reference, [paths[i] for i in used],
-                       [registrations[i] for i in used], failed)
+    return StackResult(out if channels > 1 else out[0], coverage, header, effective, reference,
+                       [frames.paths[i] for i in used], [registrations[i] for i in used], failed)
+
+
+def _stat_keys(channels: int) -> list[tuple[str, str]]:
+    """Header keywords that carry each plane's pre-warp (level, noise) in a registered frame."""
+    return [("ASKLOC", "ASKSCL")] if channels == 1 else [(f"ASKLOC{c + 1}", f"ASKSCL{c + 1}") for c in range(channels)]
 
 
 def register_files(
@@ -337,42 +455,49 @@ def register_files(
     max_stars: int = 200,
     prefix: str = "r_",
     workers: int | None = None,
+    bayer: str | None = None,
     progress: Progress | None = None,
 ) -> RegisterResult:
     """Warp every frame into the reference frame's geometry and write it as `<prefix><name>.fits`.
 
     Pixels a frame does not cover are NaN. Frames whose stars cannot be matched are skipped and listed
     in `RegisterResult.failed`. progress is called as progress("analyze" | "register", done, total).
+    With `bayer` ("auto" or a pattern name) mosaics are debayered first and written as (3, H, W) files.
     """
     _check_options("sigma", model, interpolation)
-    paths, readers, shape, workers = _open_frames(paths, "register_files", workers)
-    analysis = _analyze_frames(readers, _calibrator(shape, None, None, None), workers=workers, max_stars=max_stars,
-                               detect=True, progress=progress)
+    frames = _open_frames(paths, "register_files", workers, bayer)
+    paths, channels = frames.paths, frames.channels
+    calibrate = _calibrator(frames.shape, None, None, None)
+    analysis = _analyze_frames(frames, calibrate, max_stars=max_stars, detect=True, progress=progress)
     reference, registrations, failed = _register(analysis, paths, reference, model)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     used = sorted(registrations)
-    h, w = shape
+    h, w = frames.shape
     reference_name = paths[reference].name
+    keys = _stat_keys(channels)
 
     def write(i: int) -> Path:
-        data = np.empty((h, w), np.float32)
-        readers[i].rows_into(0, h, data)
+        planes = _read_planes(frames, i, calibrate, 0, h)
         matrix = registrations[i].matrix
-        aligned = data if i == reference else warp_image(data, matrix, interpolation=interpolation)
-        header = readers[i].header.copy()
-        _strip_scaling(header)
+        if i == reference:
+            aligned = planes
+        else:
+            aligned = np.stack([warp_image(plane, matrix, interpolation=interpolation) for plane in planes])
+        header = _output_header(frames.readers[i].header, frames)
         # Interpolation smooths noise, so a warped frame looks ~7% quieter than the unwarped reference.
         # The statistics used for normalization are recorded here, measured before warping, and read by stack_aligned.
-        header["ASKLOC"] = (float(analysis[i][1]), "background level measured before warping")
-        header["ASKSCL"] = (float(analysis[i][2]), "background noise measured before warping")
-        header["HISTORY"] = f"astrokit registered to {reference_name} model={model} interpolation={interpolation}"
+        for c, (loc_key, scale_key) in enumerate(keys):
+            header[loc_key] = (float(analysis[i][1][c]), "background level measured before warping")
+            header[scale_key] = (float(analysis[i][2][c]), "background noise measured before warping")
+        colour = f" debayer={frames.pattern}" if frames.pattern else ""
+        header["HISTORY"] = f"astrokit registered to {reference_name} model={model} interpolation={interpolation}{colour}"
         target = out_dir / f"{prefix}{paths[i].stem}.fits"
-        write_fits(target, aligned, header)
+        write_fits(target, aligned if channels > 1 else aligned[0], header)
         return target
 
     outputs = []
-    with ThreadPoolExecutor(min(workers, _WRITE_WORKERS)) as pool:
+    with ThreadPoolExecutor(min(frames.workers, _WRITE_WORKERS)) as pool:
         futures = [pool.submit(write, i) for i in used]
         try:
             for done, future in enumerate(futures, start=1):
@@ -402,6 +527,8 @@ def stack_aligned(
 ) -> StackResult:
     """Stack frames that are already aligned (NaN marks missing data), as `stack_lights` does after warping.
 
+    Frames are mono (H, W) or colour (C, H, W), such as the output of `register_files`; a colour stack
+    is combined plane by plane.
     reference: index of the frame whose background level and noise the others are normalized to
     (default: the middle one); `StackResult.header` is copied from it.
     Frames written by `register_files` carry the level and noise measured before they were warped
@@ -410,12 +537,15 @@ def stack_aligned(
     progress is called as progress("analyze" | "stack", done, total).
     """
     _check_options(method, None, None)
-    paths, readers, shape, workers = _open_frames(paths, "stack_aligned", workers)
-    analysis = _analyze_frames(readers, _calibrator(shape, None, None, None), workers=workers, max_stars=0,
-                               detect=False, progress=progress)
+    frames = _open_frames(paths, "stack_aligned", workers)
+    paths, readers, shape, channels = frames.paths, frames.readers, frames.shape, frames.channels
+    calibrate = _calibrator(shape, None, None, None)
+    analysis = _analyze_frames(frames, calibrate, max_stars=0, detect=False, progress=progress)
+    keys = _stat_keys(channels)
     for i, reader in enumerate(readers):
-        if not analysis[i][3] and "ASKLOC" in reader.header and "ASKSCL" in reader.header:
-            analysis[i] = (analysis[i][0], float(reader.header["ASKLOC"]), float(reader.header["ASKSCL"]), "")
+        if not analysis[i][3] and all(k in reader.header for pair in keys for k in pair):
+            analysis[i] = (analysis[i][0], np.array([float(reader.header[a]) for a, _ in keys]),
+                           np.array([float(reader.header[b]) for _, b in keys]), "")
     usable = [i for i, a in enumerate(analysis) if not a[3]]
     failed = [(paths[i], a[3]) for i, a in enumerate(analysis) if a[3]]
     if not usable:
@@ -424,28 +554,25 @@ def stack_aligned(
         reference = usable[len(usable) // 2]
     elif reference not in usable:
         raise ValueError(f"reference frame {reference} is unreadable or has no valid pixels")
-    ref_location, ref_scale = analysis[reference][1], analysis[reference][2]
 
     n = len(usable)
     effective = _effective_method(method, auto_winsorize, n)
-    offsets = [(analysis[i][1], analysis[i][2]) for i in usable]
-    gains = [ref_scale / s if normalize and s > 0 else 1.0 for _, s in offsets]
+    match_level = _normalizer(analysis, usable, reference, normalize)
 
     def fetch(k: int, y0: int, y1: int, dest: np.ndarray) -> None:
-        readers[usable[k]].rows_into(y0, y1, dest)
-        if normalize:
-            dest -= offsets[k][0]
-            dest *= gains[k]
-            dest += ref_location
+        planes = _read_planes(frames, usable[k], calibrate, y0, y1)
+        match_level(k, planes)
+        dest[...] = planes
 
-    out, coverage = _combine_strips(shape, n, fetch, effective=effective, sigma_low=sigma_low, sigma_high=sigma_high,
-                                    iterations=iterations, max_strip_bytes=max_strip_bytes, workers=workers,
-                                    progress=progress)
-    header = readers[reference].header.copy()
-    _strip_scaling(header)
-    for key in ("ASKLOC", "ASKSCL"):  # they describe the reference frame, not the stack
-        header.remove(key, ignore_missing=True)
+    out, coverage = _combine_strips(shape, n, channels, fetch, effective=effective, sigma_low=sigma_low,
+                                    sigma_high=sigma_high, iterations=iterations, max_strip_bytes=max_strip_bytes,
+                                    workers=frames.workers, progress=progress)
+    header = _output_header(readers[reference].header, frames)
+    for pair in keys:  # they describe the reference frame, not the stack
+        for key in pair:
+            header.remove(key, ignore_missing=True)
     header["NCOMBINE"] = (n, "number of frames combined")
     _record_exposure(header, readers, usable)
     header["HISTORY"] = f"astrokit stack of aligned frames method={effective} frames={n}/{len(paths)} normalize={normalize}"
-    return StackResult(out, coverage, header, effective, reference, [paths[i] for i in usable], [], failed)
+    return StackResult(out if channels > 1 else out[0], coverage, header, effective, reference,
+                       [paths[i] for i in usable], [], failed)

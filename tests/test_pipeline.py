@@ -118,7 +118,7 @@ def test_errors_are_clear(data, tmp_path):
         run_pipeline(PipelineInputs(lights=data["lights"], darks=[small]), PipelineSettings(), tmp_path / "e.fits")
     cube = tmp_path / "cube.fits"
     write_fits(cube, np.zeros((3,) + SHAPE, np.uint16))
-    with pytest.raises(ValueError, match="mono"):
+    with pytest.raises(ValueError, match="usable stars"):
         run_pipeline(PipelineInputs(lights=[cube]), PipelineSettings(), tmp_path / "e.fits")
 
 
