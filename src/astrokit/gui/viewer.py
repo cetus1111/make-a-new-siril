@@ -319,9 +319,14 @@ class ViewerWindow(QMainWindow):
         self.bg_cancel_action.setEnabled(False)
         self.bg_cancel_action.triggered.connect(self.background_panel.cancel)
         menu.addAction(self.bg_run_action)
-        menu.addAction(self.colour_run_action)
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
+
+        # colour balance has its own menu; it runs from the same panel and library, so it shares the cancel action
+        self.colour_menu = self.menuBar().addMenu("컬러 보정")
+        self.colour_menu.addAction(self.colour_run_action)
+        self.colour_menu.addSeparator()
+        self.colour_menu.addAction(self.bg_cancel_action)
 
     def _show_library_panel(self) -> None:
         self.library_dock.show()
