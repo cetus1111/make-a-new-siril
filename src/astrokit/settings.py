@@ -43,6 +43,29 @@ def save(values: dict) -> None:
         pass
 
 
+def session_path() -> Path:
+    return data_dir() / "session.json"
+
+
+def load_session() -> dict | None:
+    """The tabs of the last session (see `ViewerWindow.session_state`), or None."""
+    try:
+        data = json.loads(session_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("tabs"), list) and data["tabs"] else None
+
+
+def save_session(state: dict) -> None:
+    """Remember the tabs; like `save`, a failure is ignored."""
+    path = session_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def workspace() -> Path | None:
     """The workspace folder, or None when none is set or the saved folder no longer exists."""
     text = load().get("workspace")

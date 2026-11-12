@@ -37,9 +37,10 @@ class LibraryPanel(QWidget):
     selectionChanged = Signal()  # the selected image (or whether there is one) changed
     libraryChanged = Signal()  # entries were added or removed
 
-    def __init__(self, parent: QWidget | None = None, store: Path | None = None):
+    def __init__(self, parent: QWidget | None = None, store: Path | None = None, remember: bool = True):
+        """remember=False keeps the list in memory only: a work tab's library is saved with the tab's session."""
         super().__init__(parent)
-        self._store = default_store() if store is None else Path(store)
+        self._store = (default_store() if store is None else Path(store)) if remember else None
         self.title = QLabel()
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -113,7 +114,17 @@ class LibraryPanel(QWidget):
     def _refresh_title(self) -> None:
         self.title.setText(f"이미지 라이브러리 ({self.list.count()})")
 
+    def set_images(self, paths) -> None:
+        """Replace the list (files that no longer exist are left out)."""
+        self.list.clear()
+        for path in paths:
+            if Path(path).is_file():
+                self.add_image(path, select=False)
+        self._changed()
+
     def _load(self) -> None:
+        if self._store is None:
+            return
         try:
             names = json.loads(self._store.read_text(encoding="utf-8")).get("images", [])
         except (OSError, ValueError, AttributeError):
@@ -123,6 +134,8 @@ class LibraryPanel(QWidget):
                 self.add_image(name, select=False)
 
     def _save(self) -> None:
+        if self._store is None:
+            return
         try:
             self._store.parent.mkdir(parents=True, exist_ok=True)
             self._store.write_text(json.dumps({"images": [str(p) for p in self.images()]}, ensure_ascii=False, indent=1),

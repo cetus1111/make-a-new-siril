@@ -35,6 +35,7 @@ class ImageCanvas(QWidget):
         self._fit = True
         self._drag_from: QPointF | None = None
         self._background = QColor(24, 24, 24)
+        self._placeholder = ""
 
     @property
     def scale(self) -> float:
@@ -61,6 +62,27 @@ class ImageCanvas(QWidget):
             self.fit_to_window()
         else:
             self.update()
+
+    def set_placeholder(self, text: str) -> None:
+        """The text shown in the middle while there is no image."""
+        self._placeholder = text
+        self.update()
+
+    def view_state(self) -> dict:
+        """Zoom and position, so a tab can show its image the way the user left it."""
+        return {"scale": self._scale, "center": (self._center.x(), self._center.y()), "fit": self._fit}
+
+    def set_view_state(self, state: dict) -> None:
+        if not self._levels or not state:
+            return
+        if state.get("fit", True):
+            self.fit_to_window()
+            return
+        self._fit = False
+        self._scale = float(state["scale"])
+        self._center = QPointF(*state["center"])
+        self._clamp_center()
+        self._changed()
 
     def clear(self) -> None:
         self._levels, self._size = [], (0, 0)
@@ -129,6 +151,12 @@ class ImageCanvas(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), self._background)
         if not self._levels:
+            if self._placeholder:
+                painter.setPen(QColor(130, 130, 130))
+                font = painter.font()
+                font.setPointSize(font.pointSize() + 4)
+                painter.setFont(font)
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._placeholder)
             return
         width, height = self._size
         level = self._levels[self._level_index()]

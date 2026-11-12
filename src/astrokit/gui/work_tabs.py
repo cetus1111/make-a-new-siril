@@ -29,11 +29,14 @@ GENERIC_FOLDERS = {
 
 @dataclass
 class WorkTab:
-    panel: object  # the tab's PipelinePanel
+    panel: object  # the tab's PipelinePanel (frame lists, settings, output, log)
     name: str
     auto_named: bool = True  # False once the user has typed a name
     named_from_data: bool = False  # True once the name was taken from the folder the frames came from
     image: Path | None = None  # the image this tab was showing in the viewer
+    library: object = None  # the tab's own image library
+    background: object = None  # the tab's own background / colour panel
+    view: dict | None = None  # how the tab shows its image: stretch, linked channels, zoom ... (None: the defaults)
 
 
 def blank_name(taken: Iterable[str]) -> str:

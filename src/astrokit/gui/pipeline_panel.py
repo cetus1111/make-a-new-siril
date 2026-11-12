@@ -409,6 +409,28 @@ class PipelinePanel(QWidget):
             save_masters=self.masters_box.isChecked(),
         )
 
+    def state(self) -> dict:
+        """The frame lists, master files and output location (what a work tab keeps between sessions)."""
+        return {
+            "lists": {kind: [str(p) for p in file_list.paths()] for kind, file_list in self.lists.items()},
+            "masters": {kind: edit.text() for kind, edit in self.master_edits.items()},
+            "output_folder": self.folder_edit.text(),
+            "output_name": self.name_edit.text(),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        """Put back what `state()` returned; files that no longer exist are skipped."""
+        for kind, names in (state.get("lists") or {}).items():
+            if kind in self.lists:
+                self.lists[kind].add_paths([Path(n) for n in names if Path(n).is_file()])
+        for kind, name in (state.get("masters") or {}).items():
+            if kind in self.master_edits and name and Path(name).is_file():
+                self.set_master(kind, name)
+        if state.get("output_folder"):
+            self.folder_edit.setText(state["output_folder"])
+        if state.get("output_name"):
+            self.name_edit.setText(state["output_name"])
+
     def output_folder(self) -> Path | None:
         text = self.folder_edit.text().strip()
         return Path(text) if text else None

@@ -138,6 +138,9 @@ def _format_value(value) -> str:
     return str(int(value)) if np.issubdtype(type(value), np.integer) else f"{float(value):.6g}"
 
 
+EMPTY_HINT = "파일을 열거나 여기로 끌어다 놓으세요"
+
+
 class ViewerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -145,6 +148,7 @@ class ViewerWindow(QMainWindow):
         self.resize(1280, 860)
         self.setAcceptDrops(True)
         self.canvas = ImageCanvas()
+        self.canvas.set_placeholder(EMPTY_HINT)  # an empty tab shows this in the middle of the image area
         self.work_bar = WorkTabBar()  # the work tabs sit under the image
         centre = QWidget()
         centre_layout = QVBoxLayout(centre)
@@ -155,6 +159,7 @@ class ViewerWindow(QMainWindow):
         self.setCentralWidget(centre)
         self._tabs: list[WorkTab] = []
         self._shown_tab: WorkTab | None = None  # the tab whose panel and image are on screen
+        self._restoring = False  # True while the last session's tabs are being put back (nothing is saved then)
 
         self._image: np.ndarray | None = None
         self._header = None
@@ -181,7 +186,7 @@ class ViewerWindow(QMainWindow):
         self._sync_strength()
         self._refresh_workspace()
         self._connect_work_bar()
-        self.new_tab()
+        self._restore_session()
 
     def _build_actions(self) -> None:
         self.open_action = QAction("열기…", self)
@@ -324,20 +329,17 @@ class ViewerWindow(QMainWindow):
     def _build_background_menu(self) -> None:
         """The 배경 추출 menu works on the image library: results pile up there and any of them can be cleaned."""
         # the image library is its own panel, on the right beside the FITS header; the settings stay on the left
-        self.library_panel = LibraryPanel()
-        self.library_panel.openRequested.connect(self.open_path)
+        self.library_stack = QStackedWidget()  # every work tab has its own library, the current tab's on top
         self.library_dock = QDockWidget("라이브러리", self)
-        self.library_dock.setWidget(self.library_panel)
+        self.library_dock.setWidget(self.library_stack)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.library_dock)
         self.tabifyDockWidget(self.header_dock, self.library_dock)
         self.header_dock.raise_()
         self.view_menu.addAction(self.library_dock.toggleViewAction())
 
-        self.background_panel = BackgroundPanel(self.library_panel)
-        self.background_panel.resultReady.connect(self.open_path)
-        self.background_panel.runningChanged.connect(self._on_job_running)
+        self.background_stack = QStackedWidget()  # ... and its own background-extraction / colour settings
         self.background_dock = QDockWidget("배경 추출", self)
-        self.background_dock.setWidget(self.background_panel)
+        self.background_dock.setWidget(self.background_stack)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.background_dock)
         self.tabifyDockWidget(self.pipeline_dock, self.background_dock)
         self.pipeline_dock.raise_()
@@ -363,7 +365,7 @@ class ViewerWindow(QMainWindow):
         self.colour_run_action.triggered.connect(self._run_colour)
         self.bg_cancel_action = QAction("작업 취소", self)
         self.bg_cancel_action.setEnabled(False)
-        self.bg_cancel_action.triggered.connect(self.background_panel.cancel)
+        self.bg_cancel_action.triggered.connect(self._cancel_background)
         menu.addAction(self.bg_run_action)
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
@@ -398,34 +400,70 @@ class ViewerWindow(QMainWindow):
         self.library_panel.add_image(self._path)
 
     # -- work tabs ----------------------------------------------------------------------------------------
+    # Everything a tab works with is its own: frame lists and settings (PipelinePanel), image library,
+    # background / colour panel, and the way it shows its image. The panels of the tab that is showing are
+    # the `pipeline_panel`, `library_panel` and `background_panel` properties.
 
     @property
     def pipeline_panel(self) -> PipelinePanel:
-        """The panel of the tab that is showing."""
         return self._tabs[self.work_bar.current()].panel
+
+    @property
+    def library_panel(self) -> LibraryPanel:
+        return self._tabs[self.work_bar.current()].library
+
+    @property
+    def background_panel(self) -> BackgroundPanel:
+        return self._tabs[self.work_bar.current()].background
 
     def _connect_work_bar(self) -> None:
         self.work_bar.currentChanged.connect(self._on_tab_changed)
         self.work_bar.newRequested.connect(lambda: self.new_tab())
         self.work_bar.renameRequested.connect(self.rename_tab)
         self.work_bar.closeRequested.connect(self.close_tab)
-        self.work_bar.tabMoved.connect(lambda src, dst: self._tabs.insert(dst, self._tabs.pop(src)))
+        self.work_bar.tabMoved.connect(self._on_tab_moved)
 
     def tab_names(self) -> list[str]:
         return [tab.name for tab in self._tabs]
 
-    def new_tab(self, name: str | None = None, select: bool = True) -> WorkTab:
-        """Add a work tab. Without a name it is 새탭1, 새탭2, ... until frames are added to it."""
+    def new_tab(self, name: str | None = None, select: bool = True, saved: dict | None = None) -> WorkTab:
+        """Add a work tab. Without a name it is 새탭1, 새탭2, ... until frames are added to it.
+
+        `saved` (one entry of `session_state`) puts a tab of the last session back.
+        """
         panel = PipelinePanel()
-        tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
-                      auto_named=name is None, named_from_data=name is not None)
+        library = LibraryPanel(remember=False)
+        background = BackgroundPanel(library)
+        if saved:
+            tab = WorkTab(panel, str(saved.get("name") or blank_name(self.tab_names())),
+                          auto_named=bool(saved.get("auto_named", True)), named_from_data=bool(saved.get("named_from_data")))
+            tab.image = Path(saved["image"]) if saved.get("image") else None
+            tab.view = saved.get("view") if isinstance(saved.get("view"), dict) else None
+            tab.name = unique_name(tab.name, self.tab_names())
+        else:
+            tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
+                          auto_named=name is None, named_from_data=name is not None)
+        tab.library, tab.background = library, background
         panel.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
-        panel.imageSaved.connect(self.library_panel.add_image)
+        background.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
+        panel.imageSaved.connect(library.add_image)  # a finished stack goes into this tab's library
+        library.openRequested.connect(self.open_path)
         panel.runningChanged.connect(self._on_job_running)
-        for kind in ("light", "dark", "flat", "bias"):
-            panel.lists[kind].changed.connect(lambda t=tab: self._name_tab_from_data(t))
+        background.runningChanged.connect(self._on_job_running)
+        library.libraryChanged.connect(self._save_session)
+        for kind, file_list in panel.lists.items():
+            file_list.changed.connect(lambda t=tab: self._on_tab_data_changed(t))
         self._tabs.append(tab)
         self.pipeline_stack.addWidget(panel)
+        self.library_stack.addWidget(library)
+        self.background_stack.addWidget(background)
+        if saved:
+            was, self._restoring = self._restoring, True
+            try:
+                library.set_images(saved.get("library") or [])
+                panel.restore_state(saved.get("pipeline") or {})
+            finally:
+                self._restoring = was
         index = self.work_bar.add_tab(tab.name)
         if select:
             self.work_bar.set_current(index)
@@ -434,25 +472,68 @@ class ViewerWindow(QMainWindow):
         self._on_job_running()
         return tab
 
+    # how a tab shows its image: restored when the tab is selected
+    _VIEW_DEFAULTS = {"mode": "auto", "beta": ASINH_DEFAULT, "target": display.TARGET_BACKGROUND, "linked": True, "manual": None}
+
+    def view_state(self) -> dict:
+        return {"mode": self._mode, "beta": self._beta, "target": self._target, "linked": self._linked,
+                "flip": self._flip, "manual": list(self._manual) if self._manual else None,
+                "canvas": self.canvas.view_state() if self.canvas.has_image else None}
+
+    def apply_view_state(self, view: dict | None) -> None:
+        """Show the image the way a tab had it (None: the defaults, with the stretch of a fresh tab)."""
+        state = {**self._VIEW_DEFAULTS, **(view or {})}
+        self._mode = state["mode"] if state["mode"] in MODE_LABELS else "auto"
+        self._beta, self._target, self._linked = float(state["beta"]), float(state["target"]), bool(state["linked"])
+        self._manual = tuple(state["manual"]) if state["manual"] else None
+        if view and "flip" in view:
+            self._flip = bool(view["flip"])
+        for widget, setter in ((self.mode_box, lambda: self.mode_box.setCurrentIndex(self.mode_box.findData(self._mode))),
+                               (self.linked_box, lambda: self.linked_box.setChecked(self._linked)),
+                               (self.flip_box, lambda: self.flip_box.setChecked(self._flip))):
+            widget.blockSignals(True)
+            setter()
+            widget.blockSignals(False)
+        self._sync_strength()
+        if self._image is not None:
+            self._render()
+            if view and view.get("canvas"):
+                self.canvas.set_view_state(view["canvas"])
+
     def _on_tab_changed(self, index: int) -> None:
         if not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
         if tab is self._shown_tab:
             return
+        if self._shown_tab in self._tabs:
+            self._shown_tab.view = self.view_state()  # the tab we leave keeps its stretch and zoom
         self._shown_tab = tab
         self.pipeline_stack.setCurrentWidget(tab.panel)
+        self.library_stack.setCurrentWidget(tab.library)
+        self.background_stack.setCurrentWidget(tab.background)
         if tab.image is not None and tab.image.is_file():
             self.open_path(tab.image)
         else:
             self.clear_image()
+        self.apply_view_state(tab.view)
+        self._refresh_tab_label()
         self._on_job_running()
+
+    def _on_tab_moved(self, source: int, target: int) -> None:
+        self._tabs.insert(target, self._tabs.pop(source))
+        self._save_session()
 
     def _on_tab_result(self, tab: WorkTab, path) -> None:
         """A result is shown at once in the tab that is showing; another tab shows it when it is selected."""
         tab.image = Path(path)
         if tab is self._shown_tab:
             self.open_path(path)
+        self._save_session()
+
+    def _on_tab_data_changed(self, tab: WorkTab) -> None:
+        self._name_tab_from_data(tab)
+        self._save_session()
 
     def _name_tab_from_data(self, tab: WorkTab) -> None:
         """The first frames added to a tab name it after their folder (unless the user named it already)."""
@@ -469,6 +550,12 @@ class ViewerWindow(QMainWindow):
         others = [t.name for t in self._tabs if t is not tab]
         tab.name = unique_name(name, others)
         self.work_bar.set_name(self._tabs.index(tab), tab.name)
+        self._refresh_tab_label()
+        self._save_session()
+
+    def _refresh_tab_label(self) -> None:
+        tab = self._shown_tab
+        self._tab_label.setText(f"탭: {tab.name}    " if tab else "")
 
     def rename_tab(self, index: int) -> None:
         if not 0 <= index < len(self._tabs):
@@ -484,23 +571,64 @@ class ViewerWindow(QMainWindow):
         if len(self._tabs) <= 1 or not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
-        if tab.panel.running:
+        if tab.panel.running or tab.background.running:
             QMessageBox.warning(self, "탭을 닫을 수 없음", f"'{tab.name}' 탭에서 작업이 진행 중입니다. 먼저 취소하세요.")
             return
-        has_data = any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists)
+        has_data = any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists) or tab.library.list.count()
         if has_data and QMessageBox.question(
-            self, "탭 닫기", f"'{tab.name}' 탭을 닫으면 이 탭의 프레임 목록과 설정이 사라집니다 (파일은 지워지지 않습니다). 닫을까요?",
+            self, "탭 닫기", f"'{tab.name}' 탭을 닫으면 이 탭의 프레임 목록, 라이브러리와 설정이 사라집니다 (파일은 지워지지 않습니다). 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             return
         was_shown = tab is self._shown_tab
         self._tabs.pop(index)
         if was_shown:
             self._shown_tab = None  # the tab bar picks a neighbour; _on_tab_changed then shows it
-        self.pipeline_stack.removeWidget(tab.panel)
-        tab.panel.deleteLater()
+        for stack, widget in ((self.pipeline_stack, tab.panel), (self.library_stack, tab.library), (self.background_stack, tab.background)):
+            stack.removeWidget(widget)
+            widget.deleteLater()
         self.work_bar.remove_tab(index)
         if was_shown and self._shown_tab is None:
             self._on_tab_changed(self.work_bar.current())
+        self._on_job_running()
+
+    # -- the session: tabs are put back the next time the program starts ------------------------------------
+
+    def session_state(self) -> dict:
+        if self._shown_tab in self._tabs:
+            self._shown_tab.view = self.view_state()
+        return {
+            "current": self.work_bar.current(),
+            "tabs": [
+                {"name": t.name, "auto_named": t.auto_named, "named_from_data": t.named_from_data,
+                 "image": str(t.image) if t.image else "", "library": [str(p) for p in t.library.images()],
+                 "pipeline": t.panel.state(), "view": t.view}
+                for t in self._tabs
+            ],
+        }
+
+    def _save_session(self) -> None:
+        if self._restoring or not self._tabs or self._shown_tab is None:
+            return
+        app_settings.save_session(self.session_state())
+
+    def _restore_session(self) -> None:
+        """Put the last session's tabs back; without one, start with a blank tab (and the old shared library)."""
+        saved = app_settings.load_session()
+        self._restoring = True
+        try:
+            if saved:
+                for entry in saved["tabs"]:
+                    if isinstance(entry, dict):
+                        self.new_tab(saved=entry, select=False)
+            if not self._tabs:
+                tab = self.new_tab(select=False)
+                legacy = LibraryPanel()  # the single library of earlier versions becomes the first tab's library
+                tab.library.set_images(legacy.images())
+        finally:
+            self._restoring = False
+        current = saved.get("current", 0) if saved else 0
+        if isinstance(current, int) and 0 <= current < len(self._tabs):
+            self.work_bar.set_current(current)
         self._on_job_running()
 
     def _show_pipeline_panel(self) -> None:
@@ -517,31 +645,40 @@ class ViewerWindow(QMainWindow):
 
     def _on_job_running(self, _running: bool = False) -> None:
         """One job at a time: while either panel runs, the other one cannot start."""
-        panels = [tab.panel for tab in self._tabs]
-        pipeline, background = any(p.running for p in panels), self.background_panel.running
+        panels, backgrounds = [tab.panel for tab in self._tabs], [tab.background for tab in self._tabs]
+        pipeline, background = any(p.running for p in panels), any(b.running for b in backgrounds)
         for action in (*self.step_actions.values(), self.all_action):
             action.setEnabled(not pipeline and not background)
         self.cancel_action.setEnabled(pipeline)
         self.bg_run_action.setEnabled(not pipeline and not background)
         self.colour_run_action.setEnabled(not pipeline and not background)
         self.bg_cancel_action.setEnabled(background)
-        for panel in panels:  # a tab cannot start while any other tab, or the background panel, is working
+        for panel in panels:  # one job at a time in the whole window: nothing starts while another tab is working
             panel.set_blocked(background or any(other.running for other in panels if other is not panel))
-        self.background_panel.set_blocked(pipeline)
+        for panel in backgrounds:
+            panel.set_blocked(pipeline or any(other.running for other in backgrounds if other is not panel))
+        self._save_session()
 
     def _cancel_pipeline(self) -> None:
         for tab in self._tabs:
             if tab.panel.running:
                 tab.panel.cancel()
 
+    def _cancel_background(self) -> None:
+        for tab in self._tabs:
+            if tab.background.running:
+                tab.background.cancel()
+
     def _build_status(self) -> None:
-        self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")
+        self._info = QLabel("")
         self._hover = QLabel("")
         self._hover.setMinimumWidth(380)  # a fixed width keeps the status bar from reflowing while the mouse moves
         self._zoom = QLabel("")
         self._zoom.setMinimumWidth(50)
         self._workspace_label = QLabel()
+        self._tab_label = QLabel()
         self.statusBar().addWidget(self._info, 1)
+        self.statusBar().addPermanentWidget(self._tab_label)
         self.statusBar().addPermanentWidget(self._workspace_label)
         self.statusBar().addPermanentWidget(self._hover)
         self.statusBar().addPermanentWidget(self._zoom)
@@ -621,7 +758,7 @@ class ViewerWindow(QMainWindow):
         self.canvas.clear()
         self.histogram.clear()
         self.header_panel.set_header(fits.Header())
-        self._info.setText("파일을 열거나 여기로 끌어다 놓으세요")
+        self._info.setText("")
         self._hover.setText("")
         self.setWindowTitle("Astrokit 뷰어")
 
@@ -732,12 +869,13 @@ class ViewerWindow(QMainWindow):
             self.open_path(paths[0])
 
     def closeEvent(self, event) -> None:
-        if (any(tab.panel.running for tab in self._tabs) or self.background_panel.running) and QMessageBox.question(
+        if any(tab.panel.running or tab.background.running for tab in self._tabs) and QMessageBox.question(
             self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
             return
-        self.background_panel.shutdown()
+        self._save_session()
         for tab in self._tabs:
+            tab.background.shutdown()
             tab.panel.shutdown()
         super().closeEvent(event)
