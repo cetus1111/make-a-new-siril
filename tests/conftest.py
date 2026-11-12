@@ -14,7 +14,7 @@ def private_data_dir(monkeypatch):
     monkeypatch.setenv("ASTROKIT_DATA_DIR", tempfile.mkdtemp(prefix="astrokit_test_data_"))
 
 
-_PANEL_MODULES = ("astrokit.gui.pipeline_panel", "astrokit.gui.background_panel")
+_PANEL_MODULES = ("astrokit.gui.pipeline_panel", "astrokit.gui.background_panel", "astrokit.gui.denoise_panel")
 
 
 @pytest.fixture(autouse=True)

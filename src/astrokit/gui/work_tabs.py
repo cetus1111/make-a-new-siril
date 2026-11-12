@@ -18,6 +18,8 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QMenu, QTabBar, QToolButton, QWidget
 
+from astrokit.gui.dragdrop import unpack_paths
+
 BLANK_NAME = "새탭"
 TAB_MAX_WIDTH = 230  # a lone tab is long ...
 TAB_MIN_WIDTH = 64  # ... and tabs shrink as more are added, down to this
@@ -84,11 +86,42 @@ def suggest_tab_name(paths: Iterable[str | Path]) -> str | None:
 
 class _TabBar(QTabBar):
     renameRequested = Signal(int)
+    libraryDragEntered = Signal(bool)  # a drag of library images is over the bar / has left it
+    pathsDropped = Signal(list)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setAcceptDrops(True)
         self.available_width = 0  # the room the tabs share (set by the owner); 0 until it is known
         self.setElideMode(Qt.TextElideMode.ElideRight)  # a long name is cut with "..." when its tab is narrow
+
+    # A drag of library images may be dropped on the bar, on a tab or between them: they open in new tabs. (A QTabBar
+    # normally switches tabs while something is dragged over it; here the drag is ours.)
+    def dragEnterEvent(self, event) -> None:
+        if unpack_paths(event.mimeData()):
+            event.acceptProposedAction()
+            self.libraryDragEntered.emit(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if unpack_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self.libraryDragEntered.emit(False)
+        event.accept()
+
+    def dropEvent(self, event) -> None:
+        paths = unpack_paths(event.mimeData())
+        self.libraryDragEntered.emit(False)
+        if paths:
+            event.acceptProposedAction()
+            self.pathsDropped.emit(paths)
+        else:
+            event.ignore()
 
     def tab_width(self) -> int:
         """Every tab gets the same share of the room: long with one tab, shorter with each tab added."""
@@ -125,9 +158,11 @@ class WorkTabBar(QWidget):
     renameRequested = Signal(int)
     closeRequested = Signal(int)
     tabMoved = Signal(int, int)
+    pathsDropped = Signal(list)  # library images were dropped here: open each in a tab of its own
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setAcceptDrops(True)
         self.bar = _TabBar()
         self.bar.setShape(QTabBar.Shape.RoundedSouth)
         self.bar.setMovable(True)
@@ -151,6 +186,8 @@ class WorkTabBar(QWidget):
         self.bar.renameRequested.connect(self.renameRequested)
         self.bar.customContextMenuRequested.connect(self._context_menu)
         self.add_button.clicked.connect(self.newRequested)
+        self.bar.pathsDropped.connect(self.pathsDropped)
+        self.bar.libraryDragEntered.connect(self._show_drop_target)
 
     # -- the tabs ---------------------------------------------------------------------------------------
 
@@ -186,6 +223,37 @@ class WorkTabBar(QWidget):
 
     def set_current(self, index: int) -> None:
         self.bar.setCurrentIndex(index)
+
+    def _show_drop_target(self, active: bool) -> None:
+        """Tint the bar while library images are dragged over it, so it is clear that they will open here."""
+        self.setStyleSheet("background: rgba(60, 120, 200, 70);" if active else "")
+
+    # the empty space beside the tabs takes drops too
+    def dragEnterEvent(self, event) -> None:
+        if unpack_paths(event.mimeData()):
+            event.acceptProposedAction()
+            self._show_drop_target(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if unpack_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._show_drop_target(False)
+        event.accept()
+
+    def dropEvent(self, event) -> None:
+        paths = unpack_paths(event.mimeData())
+        self._show_drop_target(False)
+        if paths:
+            event.acceptProposedAction()
+            self.pathsDropped.emit(paths)
+        else:
+            event.ignore()
 
     def closable(self) -> bool:
         return self.bar.count() > 1

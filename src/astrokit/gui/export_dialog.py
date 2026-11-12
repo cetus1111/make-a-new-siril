@@ -42,8 +42,12 @@ def _format_size(size: float) -> str:
 class ExportDialog(QDialog):
     """Asks how and where to save `data`; `settings()` and `path()` are valid after `exec()` returns accepted."""
 
-    def __init__(self, parent: QWidget | None, data: np.ndarray, name: str, folder: str, flip: bool = True):
+    def __init__(self, parent: QWidget | None, data: np.ndarray, name: str, folder: str, flip: bool = True,
+                 names: list[str] | None = None):
+        """`names` (the file names without extension) switches to saving several images into one folder."""
         super().__init__(parent)
+        self._names = list(names) if names and len(names) > 1 else []
+        self._batch = bool(self._names)
         self.setWindowTitle("다른 형식으로 저장")
         self.setMinimumWidth(520)
         self._data = data
@@ -51,8 +55,9 @@ class ExportDialog(QDialog):
         planes = data.shape[0] if data.ndim == 3 else 1
         low, high, missing = export.range_report(data)
         self._range = (low, high)
+        head = f"이미지 {len(self._names)}개를 같은 설정으로 저장합니다 (아래는 첫 번째 이미지 기준)\n" if self._batch else ""
         self.info = QLabel(
-            f"{data.shape[-1]} × {data.shape[-2]} 픽셀, {'RGB 컬러' if planes == 3 else '모노'}, 원본 {data.dtype}\n"
+            head + f"{data.shape[-1]} × {data.shape[-2]} 픽셀, {'RGB 컬러' if planes == 3 else '모노'}, 원본 {data.dtype}\n"
             f"값의 범위 {low:.6g} ~ {high:.6g}" + ("  (데이터 없는 픽셀 있음)" if missing else ""))
         remembered = app_settings.load().get(SETTINGS_KEY) or {}
 
@@ -85,7 +90,7 @@ class ExportDialog(QDialog):
         form.addRow(self.scaling_label, self.scaling_box)
         self.quality_label = QLabel("JPEG 화질")
         form.addRow(self.quality_label, self.quality_spin)
-        form.addRow("저장 위치", path_row)
+        form.addRow("저장 폴더" if self._batch else "저장 위치", path_row)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("저장")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
@@ -102,7 +107,7 @@ class ExportDialog(QDialog):
         self._fill_scalings(remembered.get("scaling"))
         self._folder = folder
         self._name = name
-        self.path_edit.setText(str(Path(folder) / name) if folder else name)
+        self.path_edit.setText(folder if self._batch else (str(Path(folder) / name) if folder else name))
         self._fix_extension()
         self.format_box.currentIndexChanged.connect(self._on_format)
         self.depth_box.currentIndexChanged.connect(self._on_depth)
@@ -156,11 +161,14 @@ class ExportDialog(QDialog):
             jpeg_quality=self.quality_spin.value(), flip=self._flip)
 
     def path(self) -> Path:
+        """The file to write, or (for several images) the folder to write them in."""
+        if self._batch:
+            return Path(self.path_edit.text().strip())
         return export.with_suffix(self.path_edit.text().strip(), self.format_box.currentData())
 
     def _fix_extension(self) -> None:
         text = self.path_edit.text().strip()
-        if text:
+        if text and not self._batch:
             self.path_edit.setText(str(export.with_suffix(self._strip_known_suffix(text), self.format_box.currentData())))
 
     @staticmethod
@@ -199,6 +207,11 @@ class ExportDialog(QDialog):
     # -- the file -----------------------------------------------------------------------------------------
 
     def _browse(self) -> None:
+        if self._batch:
+            folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.path_edit.text().strip() or app_settings.start_folder())
+            if folder:
+                self.path_edit.setText(folder)
+            return
         fmt = self.format_box.currentData()
         start = self.path_edit.text().strip() or app_settings.start_folder()
         name, _ = QFileDialog.getSaveFileName(self, "저장할 파일", start, FILTERS[fmt])
@@ -212,14 +225,30 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, "저장할 수 없음", "저장할 파일 이름을 입력하세요.")
             return
         target = self.path()
+        if self._batch:
+            if target.exists() and not target.is_dir():
+                QMessageBox.warning(self, "저장할 수 없음", "폴더 이름이 이미 다른 파일로 있습니다.")
+                return
+            suffix = export.SUFFIXES[self.format_box.currentData()]
+            existing = [n for n in self._names if (target / (n + suffix)).exists()]
+            if existing and QMessageBox.question(
+                    self, "덮어쓰기", f"{existing[0]}{suffix}" + (f" 외 {len(existing) - 1}개 파일" if len(existing) > 1 else "")
+                    + "이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
+                return
+            self._remember()
+            self.accept()
+            return
         if Path(text).is_dir() or target.is_dir():
             QMessageBox.warning(self, "저장할 수 없음", "폴더가 아니라 파일 이름을 입력하세요.")
             return
         if target.exists() and QMessageBox.question(self, "덮어쓰기", f"{target.name}이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
             return
+        self._remember()
+        self.accept()
+
+    def _remember(self) -> None:
         values = app_settings.load()
         settings = self.settings()
         values[SETTINGS_KEY] = {"format": settings.format, "depth": settings.depth, "source": settings.source,
                                 "scaling": settings.scaling, "jpeg_quality": settings.jpeg_quality}
         app_settings.save(values)
-        self.accept()

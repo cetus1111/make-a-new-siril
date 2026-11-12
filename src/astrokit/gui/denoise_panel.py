@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from astrokit import ai_denoise
 from astrokit import settings as app_settings
 from astrokit.denoise import DenoiseSettings
+from astrokit.gui.batch import BatchJob, BatchMixin
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import TaskJob, prepare_worker
@@ -67,15 +68,17 @@ def format_duration(seconds: float) -> str:
     return f"약 {round(seconds / 60)}분"
 
 
-class DenoisePanel(QWidget):
+class DenoisePanel(BatchMixin, QWidget):
     resultReady = Signal(str)  # the cleaned image, to be shown in the viewer
     runningChanged = Signal(bool)
 
     def __init__(self, library: LibraryPanel, parent: QWidget | None = None):
         super().__init__(parent)
         self.library = library
+        self._init_batch()
         self._job = None
         self._blocked = False
+        self._weights = dict(STAGE_WEIGHTS)
         self._stage = ""
         self._started = 0.0
         self._timer = QTimer(self)
@@ -192,9 +195,11 @@ class DenoisePanel(QWidget):
             self.ai_status.setToolTip(str(found))
 
     def _refresh_estimate(self) -> None:
-        target = self.library.selected_path()
-        seconds = estimate_seconds(target) if target is not None and target.is_file() else None
-        self.estimate_label.setText(f"예상 시간: {format_duration(seconds)} (이 PC 기준 대략)" if seconds else "")
+        chosen = [p for p in self.library.selected_paths() if p.is_file()]
+        estimates = [estimate_seconds(p) for p in chosen]
+        seconds = sum(e for e in estimates if e) if estimates and all(estimates) else None
+        many = f", 이미지 {len(chosen)}개 합계" if len(chosen) > 1 else ""
+        self.estimate_label.setText(f"예상 시간: {format_duration(seconds)} (이 PC 기준 대략{many})" if seconds else "")
 
     def _ai_model_changed(self) -> None:
         values = app_settings.load()
@@ -243,8 +248,13 @@ class DenoisePanel(QWidget):
 
     def _sync_buttons(self) -> None:
         target = self.library.selected_path()
-        self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
-        self.target_label.setToolTip(str(target) if target else "")
+        chosen = self.library.selected_paths()
+        if len(chosen) > 1:
+            self.target_label.setText(f"대상: 이미지 {len(chosen)}개 (일괄 처리)")
+            self.target_label.setToolTip("\n".join(p.name for p in chosen))
+        else:
+            self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
+            self.target_label.setToolTip(str(target) if target else "")
         self.run_button.setEnabled(not self.running and not self._blocked and target is not None)
         self.cancel_button.setEnabled(self.running)
         self.library.set_locked(self.running)
@@ -253,15 +263,16 @@ class DenoisePanel(QWidget):
         QMessageBox.warning(self, "시작할 수 없음", text)
 
     def run(self) -> None:
-        """Reduce the noise of the selected library image."""
+        """Reduce the noise of the selected library images (one after another when several are selected)."""
         if self.running or self._blocked:
             return
-        source = self.library.selected_path()
-        if source is None:
+        sources = self.library.selected_paths()
+        if not sources:
             self._warn("라이브러리에서 노이즈를 제거할 이미지를 고르세요.\n합성·배경 추출 결과는 자동으로 들어오고, 다른 파일은 '추가…'로 넣을 수 있습니다.")
             return
-        if not source.is_file():
-            self._warn(f"{source.name} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
+        missing = [p for p in sources if not p.is_file()]
+        if missing:
+            self._warn(f"{', '.join(p.name for p in missing)} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
             self.library.remove_selected()
             return
         settings = self.denoise_settings()
@@ -272,64 +283,17 @@ class DenoisePanel(QWidget):
             if ai_denoise.find_model(settings.ai_model or None) is None:
                 self._warn("노이즈 제거 AI 모델 파일을 찾지 못했습니다.\nGraXpert에서 받은 model.onnx의 위치를 'AI 모델 파일'에 지정하세요.")
                 return
-        output = output_for(source)
-        if output.exists() and QMessageBox.question(self, "덮어쓰기", f"{output.name}이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
-            return
-        self.log.clear()
-        self._log(f"시작: 노이즈 제거 — {source.name}")
-        self._stage = ""
-        self._started = time.monotonic()
-        self._job = TaskJob("denoise", (source, settings, output))
-        self._job.start()
-        self.progress.setValue(0)
-        self.status.setText("작업 프로세스를 준비하는 중…")
-        self._sync_buttons()
-        self._timer.start()
-        self.runningChanged.emit(True)
+        self._start_batch([BatchJob("노이즈 제거", source, [output_for(source)], "denoise", (source, settings, output_for(source)),
+                                    STAGE_WEIGHTS) for source in sources])
 
-    def cancel(self) -> None:
-        if self._job is not None:
-            self._job.cancel()
-            self.cancel_button.setEnabled(False)
-            self.status.setText("취소하는 중…")
+    def _make_job(self, task: str, args: tuple):
+        return TaskJob(task, args)
 
-    def shutdown(self) -> None:
-        """Stop a running job at once (the window is closing)."""
-        self._timer.stop()
-        if self._job is not None:
-            self._job.terminate()
-            self._job = None
+    def _prepare_worker(self) -> None:
+        prepare_worker()
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)
-
-    def _poll(self) -> None:
-        if self._job is None:
-            return
-        for event in self._job.poll():
-            kind = event[0]
-            if kind == "progress":
-                self._on_progress(*event[1:])
-            elif kind == "done":
-                self._finish(f"완료 ({time.monotonic() - self._started:.0f}초)")
-                self._on_done(event[1])
-            elif kind == "cancelled":
-                self._finish("취소됨")
-                self._log("취소되었습니다.")
-            elif kind == "error":
-                self._finish("오류")
-                self._log(f"오류: {event[1]}")
-                if event[2]:
-                    self._log(event[2])
-                QMessageBox.critical(self, "작업 실패", event[1])
-
-    def _finish(self, status: str) -> None:
-        self._timer.stop()
-        self._job = None
-        self.status.setText(status)
-        self._sync_buttons()
-        self.runningChanged.emit(False)
-        prepare_worker()
 
     def _on_progress(self, stage: str, done: int, total: int, message: str) -> None:
         if stage != self._stage:
@@ -339,16 +303,16 @@ class DenoisePanel(QWidget):
         total_weight = sum(STAGE_WEIGHTS.values())
         before = sum(STAGE_WEIGHTS[s] for s in order[: order.index(stage)]) if stage in order else 0
         fraction = min(1.0, done / total) if total else 0.0
-        self.progress.setValue(round(1000 * (before + STAGE_WEIGHTS.get(stage, 0) * fraction) / total_weight))
+        self._set_progress((before + STAGE_WEIGHTS.get(stage, 0) * fraction) / total_weight)
         elapsed = time.monotonic() - self._started
         detail = f"   {done}/{total}" if stage == "denoise" and total > 1 else ""
         remaining = ""
         if stage == "denoise" and 0 < done < total and elapsed > 5:
             remaining = f"   남은 시간 {format_duration(elapsed / done * (total - done))}"
-        self.status.setText(f"{STAGE_LABELS.get(stage, stage)}{detail}   경과 {elapsed:.0f}초{remaining}")
+        self.status.setText(f"{self._batch_prefix()}{STAGE_LABELS.get(stage, stage)}{detail}   경과 {elapsed:.0f}초{remaining}")
 
     def _on_done(self, result: StepResult) -> None:
-        self.progress.setValue(1000)
+        self._set_progress(1.0)
         for line in result.lines:
             self._log(line)
         self.library.add_image(result.outputs[0])  # the library keeps the result: colour balance takes it from there

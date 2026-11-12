@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 
@@ -522,6 +523,7 @@ class ViewerWindow(QMainWindow):
         self.work_bar.newRequested.connect(lambda: self.new_tab())
         self.work_bar.renameRequested.connect(self.rename_tab)
         self.work_bar.closeRequested.connect(self.close_tab)
+        self.work_bar.pathsDropped.connect(self.open_in_new_tabs)
         self.work_bar.tabMoved.connect(self._on_tab_moved)
 
     def tab_names(self) -> list[str]:
@@ -550,6 +552,8 @@ class ViewerWindow(QMainWindow):
         background.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         panel.imageSaved.connect(library.add_image)  # a finished stack goes into this tab's library
         library.openRequested.connect(self.open_path)
+        library.openInNewTabRequested.connect(self.open_in_new_tabs)
+        library.exportRequested.connect(self.export_library_images)
         panel.runningChanged.connect(self._on_job_running)
         background.runningChanged.connect(self._on_job_running)
         denoise.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
@@ -606,6 +610,69 @@ class ViewerWindow(QMainWindow):
             self._render()
             if view and view.get("canvas"):
                 self.canvas.set_view_state(view["canvas"])
+
+    def open_in_new_tabs(self, paths) -> list[WorkTab]:
+        """Open every image in a tab of its own (named after the file), each tab's library holding its image."""
+        opened = []
+        missing = []
+        for name in paths:
+            path = Path(name)
+            if not path.is_file():
+                missing.append(path.name)
+                continue
+            tab = self.new_tab(name=path.stem)
+            tab.library.add_image(path)
+            if self.open_path(path):
+                opened.append(tab)
+        if missing:
+            self._info.setText("찾을 수 없어 열지 못한 파일: " + ", ".join(missing))
+        elif opened:
+            self._info.setText(f"새 탭 {len(opened)}개에서 열었습니다" if len(opened) > 1 else self._info.text())
+        return opened
+
+    def export_library_images(self, paths) -> int:
+        """Save library images in another format, without opening them: one file, or several with the same settings."""
+        files = [Path(p) for p in paths if Path(p).is_file()]
+        if not files:
+            self._info.setText("저장할 파일을 찾을 수 없습니다")
+            return 0
+        first = read_fits(files[0])
+        dialog = ExportDialog(self, first.data, files[0].stem, str(files[0].parent), flip=True, names=[f.stem for f in files])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        settings, target = dialog.settings(), dialog.path()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        saved, notes, failed = [], [], []
+        try:
+            for index, source in enumerate(files):
+                try:
+                    image = first if index == 0 else read_fits(source)
+                    flip = str(image.header.get("ROWORDER", "BOTTOM-UP")).strip().upper() != "TOP-DOWN"
+                    visible = None
+                    if settings.source == "stretched":
+                        if self._path is not None and source == Path(self._path) and self._image is not None:
+                            black, white, mode, param = self._params()  # the image on screen keeps the stretch the user chose
+                            flip = self._flip
+                            visible = display.stretch_unit(image.data, black, white, mode, param)
+                        else:
+                            stats = display.image_stats(image.data)
+                            black, white, mid = display.auto_stretch_params(stats, True, display.TARGET_BACKGROUND)
+                            visible = display.stretch_unit(image.data, black, white, "mtf", mid)
+                    one = dataclasses.replace(settings, flip=flip)
+                    destination = target if len(files) == 1 else target / source.stem
+                    report = export.export_image(destination, image.data, image.header, one, visible)
+                    saved.append(report)
+                    notes += [f"{source.name}: {note}" for note in report.notes]
+                except Exception as error:  # one bad file must not stop the others
+                    failed.append(f"{source.name}: {error}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        if saved:
+            self._info.setText(f"저장했습니다: {saved[0].path}" if len(saved) == 1 else f"{len(saved)}개를 저장했습니다: {saved[0].path.parent}")
+        if notes or failed:
+            QMessageBox.warning(self, "저장 결과", f"{len(saved)}개 저장" + (f", {len(failed)}개 실패" if failed else "")
+                                + "\n\n" + "\n".join(notes + failed))
+        return len(saved)
 
     def _on_tab_changed(self, index: int) -> None:
         if not 0 <= index < len(self._tabs):

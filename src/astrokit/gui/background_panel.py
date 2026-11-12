@@ -34,6 +34,7 @@ from astrokit import ai_background
 from astrokit import settings as app_settings
 from astrokit.background import BackgroundGrid, BackgroundSettings
 from astrokit.colour import ColourSettings
+from astrokit.gui.batch import BatchJob, BatchMixin
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import TaskJob, prepare_worker
@@ -58,7 +59,7 @@ def colour_output_for(source: Path) -> Path:
     return source.with_name(f"{source.stem}_color.fits")
 
 
-class BackgroundPanel(QWidget):
+class BackgroundPanel(BatchMixin, QWidget):
     resultReady = Signal(str)  # the cleaned image, to be shown in the viewer
     runningChanged = Signal(bool)
     gridChanged = Signal()  # the sample grid was computed, edited or cleared
@@ -67,6 +68,7 @@ class BackgroundPanel(QWidget):
     def __init__(self, library: LibraryPanel, parent: QWidget | None = None):
         super().__init__(parent)
         self.library = library
+        self._init_batch()
         self._job = None
         self._blocked = False
         self._weights = dict(STAGE_WEIGHTS)
@@ -283,7 +285,7 @@ class BackgroundPanel(QWidget):
         return self._job is not None
 
     def _on_selection(self) -> None:
-        if self.grid is not None and self.library.selected_path() != self.grid_image:
+        if self.grid is not None and self.library.selected_paths() != [self.grid_image]:
             self._set_grid(None, None)  # points belong to one image
         self._sync_buttons()
         if self.library.selected_path() is not None and not self.running and not self._blocked:
@@ -298,14 +300,20 @@ class BackgroundPanel(QWidget):
 
     def _sync_buttons(self) -> None:
         target = self.library.selected_path()
-        self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
-        self.target_label.setToolTip(str(target) if target else "")
+        chosen = self.library.selected_paths()
+        single = len(chosen) == 1
+        if len(chosen) > 1:
+            self.target_label.setText(f"대상: 이미지 {len(chosen)}개 (일괄 처리)")
+            self.target_label.setToolTip("\n".join(p.name for p in chosen))
+        else:
+            self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
+            self.target_label.setToolTip(str(target) if target else "")
         idle = not self.running and not self._blocked and target is not None
         ai = self.model_box.currentData() == "ai"
         self.run_button.setEnabled(idle)
         self.colour_button.setEnabled(idle)
-        self.grid_button.setEnabled(idle and not ai)
-        self.apply_button.setEnabled(idle and (ai or (self.grid is not None and self.grid_image == target)))
+        self.grid_button.setEnabled(idle and not ai and single)  # the grid is edited by hand on one image
+        self.apply_button.setEnabled(idle and (ai or (single and self.grid is not None and self.grid_image == target)))
         self.clear_grid_button.setEnabled(self.grid is not None and not self.running)
         self.edit_box.setEnabled(self.grid is not None)
         self._refresh_grid_label()
@@ -363,24 +371,33 @@ class BackgroundPanel(QWidget):
         self.gridChanged.emit()
         self._sync_buttons()
 
-    def _source(self, what: str) -> Path | None:
-        """The selected library image if a job can start on it, else None (after telling the user why)."""
+    def _sources(self, what: str) -> list[Path]:
+        """The selected library images if jobs can start on them, else [] (after telling the user why)."""
         if self.running or self._blocked:
-            return None
-        source = self.library.selected_path()
-        if source is None:
+            return []
+        selected = self.library.selected_paths()
+        if not selected:
             self._warn(f"라이브러리에서 {what}할 이미지를 고르세요.\n합성 결과는 자동으로 들어오고, 다른 파일은 '추가…'로 넣을 수 있습니다.")
-            return None
-        if not source.is_file():
-            self._warn(f"{source.name} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
+            return []
+        missing = [p for p in selected if not p.is_file()]
+        if missing:
+            self._warn(f"{', '.join(p.name for p in missing)} 파일을 찾을 수 없습니다. 목록에서 제거합니다.")
             self.library.remove_selected()
+            return []
+        return selected
+
+    def _source(self, what: str) -> Path | None:
+        """The one selected image for the steps that work on a single image (the grid); None otherwise."""
+        sources = self._sources(what)
+        if len(sources) > 1:
+            self._warn("격자 방식은 점을 직접 고치는 작업이라 이미지를 하나만 골라야 합니다.\n여러 장은 '한 번에 실행'(또는 AI 모델)으로 일괄 처리하세요.")
             return None
-        return source
+        return sources[0] if sources else None
 
     def run(self) -> None:
-        """Clean the selected library image."""
-        source = self._source("배경을 제거")
-        if source is None:
+        """Clean the selected library images (one after another when several are selected)."""
+        sources = self._sources("배경을 제거")
+        if not sources:
             return
         settings = self.background_settings()
         if settings.model == "ai":
@@ -390,11 +407,14 @@ class BackgroundPanel(QWidget):
             if ai_background.find_model(settings.ai_model or None) is None:
                 self._warn("배경 추출 AI 모델 파일을 찾지 못했습니다.\nGraXpert에서 받은 model.onnx의 위치를 'AI 모델 파일'에 지정하세요.")
                 return
-        output = output_for(source)
         save_model = self.save_model_box.isChecked()
-        targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
-        self._launch("배경 추출", source, targets, "background", (source, settings, output, save_model),
-                     AI_WEIGHTS if settings.model == "ai" else STAGE_WEIGHTS)
+        jobs = []
+        for source in sources:
+            output = output_for(source)
+            targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
+            jobs.append(BatchJob("배경 추출", source, targets, "background", (source, settings, output, save_model),
+                                 AI_WEIGHTS if settings.model == "ai" else STAGE_WEIGHTS))
+        self._start_batch(jobs)
 
     def run_grid(self) -> None:
         """Step 1: compute the sample grid of the selected image and show it for editing."""
@@ -426,77 +446,29 @@ class BackgroundPanel(QWidget):
                      STAGE_WEIGHTS)
 
     def run_colour(self) -> None:
-        """Colour-balance the selected library image (it must be RGB)."""
-        source = self._source("컬러 보정")
-        if source is None:
+        """Colour-balance the selected library images (they must be RGB)."""
+        sources = self._sources("컬러 보정")
+        if not sources:
             return
         settings = self.colour_settings()
         if not (settings.neutralize or settings.white_balance):
             self._warn("하늘 중립화나 화이트밸런스 중 하나는 선택하세요.")
             return
-        output = colour_output_for(source)
-        self._launch("컬러 보정", source, [output], "colour", (source, settings, output), COLOUR_WEIGHTS)
+        self._start_batch([BatchJob("컬러 보정", source, [colour_output_for(source)], "colour",
+                                    (source, settings, colour_output_for(source)), COLOUR_WEIGHTS) for source in sources])
 
     def _launch(self, title: str, source: Path, targets: list[Path], task: str, args: tuple, weights: dict) -> None:
-        existing = [p for p in targets if p.exists()]
-        if existing and QMessageBox.question(self, "덮어쓰기", f"{existing[0].name}이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
-            return
-        self.log.clear()
-        self._log(f"시작: {title} — {source.name}")
-        self._weights = dict(weights)
-        self._stage = ""
-        self._started = time.monotonic()
-        self._job = TaskJob(task, args)
-        self._job.start()
-        self.progress.setValue(0)
-        self.status.setText("작업 프로세스를 준비하는 중…")
-        self._sync_buttons()
-        self._timer.start()
-        self.runningChanged.emit(True)
+        """One job on one image (the grid steps)."""
+        self._start_batch([BatchJob(title, source, targets, task, args, weights)])
 
-    def cancel(self) -> None:
-        if self._job is not None:
-            self._job.cancel()
-            self.cancel_button.setEnabled(False)
-            self.status.setText("취소하는 중…")
+    def _make_job(self, task: str, args: tuple):
+        return TaskJob(task, args)
 
-    def shutdown(self) -> None:
-        """Stop a running job at once (the window is closing; the spare worker is stopped by the pipeline panel)."""
-        self._timer.stop()
-        if self._job is not None:
-            self._job.terminate()
-            self._job = None
+    def _prepare_worker(self) -> None:
+        prepare_worker()
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)
-
-    def _poll(self) -> None:
-        if self._job is None:
-            return
-        for event in self._job.poll():
-            kind = event[0]
-            if kind == "progress":
-                self._on_progress(*event[1:])
-            elif kind == "done":
-                self._finish(f"완료 ({time.monotonic() - self._started:.0f}초)")
-                self._on_done(event[1])
-            elif kind == "cancelled":
-                self._finish("취소됨")
-                self._log("취소되었습니다.")
-            elif kind == "error":
-                self._finish("오류")
-                self._log(f"오류: {event[1]}")
-                if event[2]:
-                    self._log(event[2])
-                QMessageBox.critical(self, "작업 실패", event[1])
-
-    def _finish(self, status: str) -> None:
-        self._timer.stop()
-        self._job = None
-        self.status.setText(status)
-        self._sync_buttons()
-        self.runningChanged.emit(False)
-        prepare_worker()
 
     def _on_progress(self, stage: str, done: int, total: int, message: str) -> None:
         if stage != self._stage:
@@ -506,11 +478,11 @@ class BackgroundPanel(QWidget):
         total_weight = sum(self._weights.values())
         before = sum(self._weights[s] for s in order[: order.index(stage)]) if stage in order else 0
         fraction = min(1.0, done / total) if total else 0.0
-        self.progress.setValue(round(1000 * (before + self._weights.get(stage, 0) * fraction) / total_weight))
-        self.status.setText(f"{STAGE_LABELS.get(stage, stage)}   경과 {time.monotonic() - self._started:.0f}초")
+        self._set_progress((before + self._weights.get(stage, 0) * fraction) / total_weight)
+        self.status.setText(f"{self._batch_prefix()}{STAGE_LABELS.get(stage, stage)}   경과 {time.monotonic() - self._started:.0f}초")
 
     def _on_done(self, result: StepResult) -> None:
-        self.progress.setValue(1000)
+        self._set_progress(1.0)
         for line in result.lines:
             self._log(line)
         if result.kind == "background_grid":  # step 1 writes no file: the grid is kept for editing and step 2
