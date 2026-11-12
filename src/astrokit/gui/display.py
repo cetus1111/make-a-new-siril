@@ -146,6 +146,28 @@ def render(image, black, white, mode: str, param, *, flip: bool = False) -> np.n
     return np.ascontiguousarray(out[::-1]) if flip else out
 
 
+def stretch_unit(image, black, white, mode: str, param) -> np.ndarray:
+    """The same stretch as `render`, but as float32 between 0 and 1 and in the image's own layout (mono (H, W) or
+    planar (3, H, W), rows in array order): what an export needs to write the picture in 16 or 32 bits."""
+    planes = planes_of(image)
+    channels = planes.shape[0]
+    black, white, param = (np.broadcast_to(np.asarray(a, dtype=float), (channels,)) for a in (black, white, param))
+    out = np.empty(planes.shape, np.float32)
+    for c in range(channels):
+        plane = np.asarray(planes[c], dtype=np.float32)
+        inverse = 1.0 / (white[c] - black[c]) if white[c] > black[c] else 0.0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            t = np.clip((plane - np.float32(black[c])) * np.float32(inverse), 0.0, 1.0)
+            if mode == "linear":
+                value = t
+            elif mode == "asinh":
+                value = np.arcsinh(param[c] * t) / math.asinh(param[c])
+            else:  # "mtf": the midtone transfer function
+                value = (param[c] - 1.0) * t / ((2.0 * param[c] - 1.0) * t - param[c])
+        out[c] = np.where(np.isfinite(plane), np.clip(value, 0.0, 1.0), 0.0)
+    return out[0] if np.ndim(image) == 2 else out
+
+
 def build_pyramid(image: np.ndarray, min_size: int = 64) -> list[np.ndarray]:
     """The 8-bit image followed by successive 2x area-averaged reductions, down to `min_size` pixels."""
     levels = [image]

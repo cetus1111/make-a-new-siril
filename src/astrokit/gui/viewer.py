@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDockWidget,
     QFileDialog,
     QHeaderView,
@@ -30,10 +31,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from astrokit import export
 from astrokit import settings as app_settings
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.denoise_panel import DenoisePanel
+from astrokit.gui.export_dialog import ExportDialog
 from astrokit.gui.background_panel import BackgroundPanel
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
@@ -197,6 +200,11 @@ class ViewerWindow(QMainWindow):
         self.open_action = QAction("열기…", self)
         self.open_action.setShortcut(QKeySequence.StandardKey.Open)
         self.open_action.triggered.connect(self.choose_file)
+        self.export_action = QAction("다른 형식으로 저장…", self)
+        self.export_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.export_action.setStatusTip("지금 보고 있는 이미지를 PNG·TIFF·JPEG·FITS로 저장합니다 (8·16비트 정수, 32비트 실수)")
+        self.export_action.setEnabled(False)
+        self.export_action.triggered.connect(self.export_current)
         self.fit_action = QAction("창에 맞춤", self)
         self.fit_action.triggered.connect(self.canvas.fit_to_window)
         self.actual_action = QAction("100%", self)
@@ -208,6 +216,7 @@ class ViewerWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         file_menu = self.menuBar().addMenu("파일")
         file_menu.addAction(self.open_action)
+        file_menu.addAction(self.export_action)
         file_menu.addSeparator()
         self.new_tab_action = QAction("새 작업 탭", self)
         self.new_tab_action.setShortcut(QKeySequence("Ctrl+T"))
@@ -857,7 +866,35 @@ class ViewerWindow(QMainWindow):
             self._shown_tab.image = path  # each tab remembers its own image
         self._render()
         self._refresh_grid_overlay()
+        self.export_action.setEnabled(True)
         self.canvas.setFocus()
+        return True
+
+    def export_current(self) -> bool:
+        """Save the image on screen in another format (a dialog asks which, and where)."""
+        if self._image is None:
+            self._info.setText("저장할 이미지가 없습니다. 먼저 이미지를 여세요")
+            return False
+        folder = str(self._path.parent) if self._path else app_settings.start_folder()
+        dialog = ExportDialog(self, self._image, self._path.stem if self._path else "image", folder, flip=self._flip)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        settings, target = dialog.settings(), dialog.path()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            visible = None
+            if settings.source == "stretched":  # the picture exactly as the viewer shows it now
+                black, white, mode, param = self._params()
+                visible = display.stretch_unit(self._image, black, white, mode, param)
+            report = export.export_image(target, self._image, self._header, settings, visible)
+        except Exception as error:  # a full disk, a folder that cannot be written, ...
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "저장하지 못했습니다", f"{target}\n\n{error}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._info.setText(f"저장했습니다: {report.path}")
+        if report.notes:
+            QMessageBox.information(self, "저장했습니다", f"{report.path}\n\n" + "\n".join(report.notes))
         return True
 
     def clear_image(self) -> None:
@@ -869,6 +906,7 @@ class ViewerWindow(QMainWindow):
         self._info.setText("")
         self._hover.setText("")
         self.setWindowTitle("Astrokit 뷰어")
+        self.export_action.setEnabled(False)
         self._refresh_grid_overlay()
 
     def _params(self):
