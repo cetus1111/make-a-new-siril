@@ -66,7 +66,7 @@ def test_the_window_starts_with_one_blank_tab_under_the_image(qapp):
     assert window.tab_names() == ["새탭1"] and window.work_bar.names() == ["새탭1"]
     layout = window.centralWidget().layout()
     assert layout.itemAt(0).widget() is window.canvas and layout.itemAt(1).widget() is window.work_bar  # under the image
-    assert window.pipeline_panel is window._tabs[0].panel and not window.work_bar.bar.tabsClosable()
+    assert window.pipeline_panel is window._tabs[0].panel and not window.work_bar.closable()
 
 
 def test_new_tabs_are_numbered_and_each_has_its_own_panel(qapp):
@@ -79,7 +79,7 @@ def test_new_tabs_are_numbered_and_each_has_its_own_panel(qapp):
     assert window.pipeline_stack.currentWidget() is panels[2] is window.pipeline_panel
     window.work_bar.set_current(0)
     assert window.pipeline_stack.currentWidget() is panels[0] and window.pipeline_panel is panels[0]
-    assert window.work_bar.bar.tabsClosable()
+    assert window.work_bar.closable()
 
 
 def test_frames_name_the_tab_after_their_folder_but_only_once(qapp, tmp_path):
