@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from astrokit.background import BackgroundSettings, extract_background
+from astrokit.background import BackgroundGrid, BackgroundSettings, compute_grid, extract_background, extract_from_grid
 from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
 from astrokit.colour import ColourSettings, balance_colour
 from astrokit.io import read_fits, write_fits
@@ -83,6 +83,7 @@ class StepResult:
     lines: list[str]  # summary for the log
     failed: list[tuple[str, str]] = field(default_factory=list)
     seconds: float = 0.0
+    data: object = None  # a result that is not a file (the sample grid of "background_grid")
 
 
 def planned_stages(inputs: PipelineInputs) -> list[str]:
@@ -327,11 +328,16 @@ def task_background(
     settings: BackgroundSettings,
     output: str | Path,
     save_model: bool = False,
+    grid: BackgroundGrid | None = None,
     *,
     progress: Progress | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> StepResult:
-    """Remove the sky gradient from an image file and save the result (and optionally the removed surface)."""
+    """Remove the sky gradient from an image file and save the result (and optionally the removed surface).
+
+    With `grid` (sample points, see `task_background_grid`) the surface is fitted through exactly the points that
+    are switched on; without it the points are found automatically.
+    """
     source, output = Path(source), Path(output)
     if source.resolve() == output.resolve():
         raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
@@ -340,12 +346,18 @@ def task_background(
     began = time.perf_counter()
     report("sample", 0, 1, labels["sample"])
     image = read_fits(source)
-    result = extract_background(image.data, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]))
+    stage_report = lambda stage, done, total: report(stage, done, total, labels[stage])  # noqa: E731
+    if grid is not None:
+        result = extract_from_grid(image.data, grid, settings, progress=stage_report)
+    else:
+        result = extract_background(image.data, settings, progress=stage_report)
     report("save", 0, 1, labels["save"])
     header = image.header.copy()
     for key in ("BZERO", "BSCALE", "BLANK"):
         header.remove(key, ignore_missing=True)
     header["ASKBGE"] = (f"{settings.model} {settings.correction}", "astrokit background extraction")
+    if grid is not None:
+        header["HISTORY"] = f"astrokit background grid: {grid.active} of {len(grid)} points used"
     if settings.model == "ai":
         header["HISTORY"] = "astrokit background extraction with a GraXpert AI model (CC BY-NC-SA 4.0)"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -358,14 +370,42 @@ def task_background(
         outputs.append(model_path)
     kind = {"polynomial": "다항식 차수 %d" % settings.order, "rbf": "RBF", "ai": "AI 모델 (GraXpert)"}[settings.model]
     lines = [f"✔ 배경 추출: {kind}, {'빼기' if settings.correction == 'subtract' else '나누기'}"]
-    if settings.model != "ai":
+    if grid is not None:
+        lines.append(f"  편집한 격자 점 {grid.active}/{len(grid)}개로 곡면을 맞췄습니다, 곡면과의 편차 {', '.join(f'{r:.3g}' for r in result.rms)}")
+    elif settings.model != "ai":
         lines.append(f"  배경으로 쓴 칸 {result.used}/{result.total}, 곡면과의 편차 {', '.join(f'{r:.3g}' for r in result.rms)}")
     lines += [f"  유지한 하늘 밝기 {', '.join(f'{s:.6g}' for s in result.sky_level)}", f"  저장: {output}"]
     if model_path:
         lines.append(f"  제거한 배경 곡면: {model_path}")
-    if result.used < 0.5 * result.total:
+    if grid is None and result.used < 0.5 * result.total:
         lines.append("  ⚠ 절반 넘는 칸이 배경에서 제외되었습니다. 대상이 화면을 많이 차지하면 격자 칸 수를 늘리거나 차수를 낮춰 보세요")
     return StepResult("background", outputs, output, lines, seconds=time.perf_counter() - began)
+
+
+def task_background_grid(
+    source: str | Path,
+    settings: BackgroundSettings,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Step 1 of the background extraction: find the sample points of an image (`StepResult.data` is the grid).
+
+    Nothing is written; the user looks at the points in the viewer, edits them, and `task_background` with the grid
+    does the correction.
+    """
+    source = Path(source)
+    report = _reporter(progress, should_cancel)
+    labels = {"sample": "배경 샘플 측정", "fit": "배경 판정"}
+    began = time.perf_counter()
+    report("sample", 0, 1, labels["sample"])
+    image = read_fits(source)
+    grid = compute_grid(image.data, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]))
+    lines = [f"✔ 격자 계산: 점 {len(grid)}개 중 {grid.active}개가 배경으로 켜졌습니다",
+             f"  측정 상자 {grid.box}픽셀. 이미지에서 점을 추가·이동·삭제하거나 더블클릭으로 켜고 끈 뒤 '배경 보정'을 누르세요"]
+    if grid.active < 0.5 * len(grid):
+        lines.append("  ⚠ 절반 넘는 점이 꺼졌습니다. 대상이 화면을 많이 차지하면 격자 칸 수를 늘리거나 제외 강도를 올려 보세요")
+    return StepResult("background_grid", [], source, lines, seconds=time.perf_counter() - began, data=grid)
 
 
 def task_colour(
@@ -412,5 +452,6 @@ TASKS = {
     "register": task_register,
     "stack": task_stack,
     "background": task_background,
+    "background_grid": task_background_grid,
     "colour": task_colour,
 }

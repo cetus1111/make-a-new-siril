@@ -182,6 +182,10 @@ class ViewerWindow(QMainWindow):
         self._build_docks()
         self._build_status()
         self.canvas.hovered.connect(self._show_hover)
+        self.canvas.pointAdded.connect(self._on_point_added)
+        self.canvas.pointMoved.connect(self._on_point_moved)
+        self.canvas.pointRemoved.connect(lambda i: self.background_panel.grid_remove(i))
+        self.canvas.pointToggled.connect(lambda i: self.background_panel.grid_toggle(i))
         self.canvas.viewChanged.connect(self._show_zoom)
         self._sync_strength()
         self._refresh_workspace()
@@ -357,6 +361,12 @@ class ViewerWindow(QMainWindow):
         self.library_menu.addAction(self.bg_show_action)
 
         menu = self.menuBar().addMenu("배경 추출")
+        self.bg_grid_action = QAction("① 격자 계산", self)
+        self.bg_grid_action.setStatusTip("배경으로 쓸 샘플 점을 찾아 이미지 위에 표시합니다. 점을 추가·이동·삭제한 뒤 ②로 보정하세요 (다항식·RBF)")
+        self.bg_grid_action.triggered.connect(self._run_grid)
+        self.bg_apply_action = QAction("② 격자로 배경 보정", self)
+        self.bg_apply_action.setStatusTip("켜져 있는 격자 점으로 배경을 맞춰 제거하고 *_bkg.fits로 저장합니다")
+        self.bg_apply_action.triggered.connect(self._run_grid_apply)
         self.bg_run_action = QAction("선택한 이미지 배경 추출", self)
         self.bg_run_action.setStatusTip("라이브러리에서 고른 이미지의 하늘 그라디언트를 제거해 *_bkg.fits로 저장하고 라이브러리에 추가합니다")
         self.bg_run_action.triggered.connect(self._run_background)
@@ -366,6 +376,9 @@ class ViewerWindow(QMainWindow):
         self.bg_cancel_action = QAction("작업 취소", self)
         self.bg_cancel_action.setEnabled(False)
         self.bg_cancel_action.triggered.connect(self._cancel_background)
+        menu.addAction(self.bg_grid_action)
+        menu.addAction(self.bg_apply_action)
+        menu.addSeparator()
         menu.addAction(self.bg_run_action)
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
@@ -388,6 +401,14 @@ class ViewerWindow(QMainWindow):
         self._show_background_panel()
         self.background_panel.run()
 
+    def _run_grid(self) -> None:
+        self._show_background_panel()
+        self.background_panel.run_grid()
+
+    def _run_grid_apply(self) -> None:
+        self._show_background_panel()
+        self.background_panel.run_apply()
+
     def _run_colour(self) -> None:
         self._show_background_panel()
         self.background_panel.run_colour()
@@ -398,6 +419,43 @@ class ViewerWindow(QMainWindow):
             return
         self._show_library_panel()
         self.library_panel.add_image(self._path)
+
+    # -- the background grid on the image -----------------------------------------------------------------
+
+    def _grid_shown(self) -> bool:
+        """The grid is drawn only over the image it was computed for."""
+        panel = self.background_panel
+        return (panel.grid is not None and panel.grid_image is not None and self._path is not None
+                and self._image is not None and Path(panel.grid_image) == Path(self._path))
+
+    def _to_display(self, x, y, height: float):
+        """Array coordinates (y down the array's rows) -> the coordinates the canvas shows (FITS is drawn bottom-up)."""
+        return x, (height - y if self._flip else y)
+
+    def _refresh_grid_overlay(self) -> None:
+        if not self._tabs or self._shown_tab is None:
+            return
+        if not self._grid_shown():
+            self.canvas.clear_overlay()
+            self.canvas.set_edit_mode(False)
+            return
+        panel = self.background_panel
+        grid = panel.grid
+        dx, dy = self._to_display(grid.x, grid.y, grid.size[1])
+        self.canvas.set_overlay(np.column_stack([dx, dy]), grid.enabled, grid.box)
+        self.canvas.set_edit_mode(panel.edit_mode)
+
+    def _from_display(self, x: float, y: float) -> tuple[float, float]:
+        height = self.background_panel.grid.size[1]
+        return x, (height - y if self._flip else y)
+
+    def _on_point_added(self, x: float, y: float) -> None:
+        if self._grid_shown():
+            self.background_panel.grid_add(*self._from_display(x, y))
+
+    def _on_point_moved(self, index: int, x: float, y: float) -> None:
+        if self._grid_shown():
+            self.background_panel.grid_move(index, *self._from_display(x, y))
 
     # -- work tabs ----------------------------------------------------------------------------------------
     # Everything a tab works with is its own: frame lists and settings (PipelinePanel), image library,
@@ -450,6 +508,8 @@ class ViewerWindow(QMainWindow):
         library.openRequested.connect(self.open_path)
         panel.runningChanged.connect(self._on_job_running)
         background.runningChanged.connect(self._on_job_running)
+        background.gridChanged.connect(lambda t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
+        background.editModeChanged.connect(lambda _on, t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
         library.libraryChanged.connect(self._save_session)
         for kind, file_list in panel.lists.items():
             file_list.changed.connect(lambda t=tab: self._on_tab_data_changed(t))
@@ -651,6 +711,8 @@ class ViewerWindow(QMainWindow):
             action.setEnabled(not pipeline and not background)
         self.cancel_action.setEnabled(pipeline)
         self.bg_run_action.setEnabled(not pipeline and not background)
+        self.bg_grid_action.setEnabled(not pipeline and not background)
+        self.bg_apply_action.setEnabled(not pipeline and not background)
         self.colour_run_action.setEnabled(not pipeline and not background)
         self.bg_cancel_action.setEnabled(background)
         for panel in panels:  # one job at a time in the whole window: nothing starts while another tab is working
@@ -749,6 +811,7 @@ class ViewerWindow(QMainWindow):
         if self._shown_tab is not None:
             self._shown_tab.image = path  # each tab remembers its own image
         self._render()
+        self._refresh_grid_overlay()
         self.canvas.setFocus()
         return True
 
@@ -761,6 +824,7 @@ class ViewerWindow(QMainWindow):
         self._info.setText("")
         self._hover.setText("")
         self.setWindowTitle("Astrokit 뷰어")
+        self._refresh_grid_overlay()
 
     def _params(self):
         stats = self._stats
@@ -830,6 +894,7 @@ class ViewerWindow(QMainWindow):
     def _on_flip(self, checked: bool) -> None:
         self._flip = checked
         self._schedule_render()
+        self._refresh_grid_overlay()
 
     def _on_range(self, black: float, white: float) -> None:
         if self._image is None:

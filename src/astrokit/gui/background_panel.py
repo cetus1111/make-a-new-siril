@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from astrokit import ai_background
 from astrokit import settings as app_settings
-from astrokit.background import BackgroundSettings
+from astrokit.background import BackgroundGrid, BackgroundSettings
 from astrokit.colour import ColourSettings
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
@@ -45,6 +45,7 @@ STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산",
                 "sky": "하늘 밝기 측정", "stars": "별 색 측정", "infer": "AI 배경 추정"}
 STAGE_WEIGHTS = {"sample": 35, "fit": 10, "apply": 35, "save": 20}
 COLOUR_WEIGHTS = {"sky": 25, "stars": 25, "apply": 30, "save": 20}
+GRID_WEIGHTS = {"sample": 75, "fit": 25}
 AI_WEIGHTS = {"infer": 60, "apply": 20, "save": 20}
 AI_MODEL_KEY = "ai_background_model"  # the model file chosen by hand, remembered in settings.json
 
@@ -60,6 +61,8 @@ def colour_output_for(source: Path) -> Path:
 class BackgroundPanel(QWidget):
     resultReady = Signal(str)  # the cleaned image, to be shown in the viewer
     runningChanged = Signal(bool)
+    gridChanged = Signal()  # the sample grid was computed, edited or cleared
+    editModeChanged = Signal(bool)  # the user switched grid editing on or off
 
     def __init__(self, library: LibraryPanel, parent: QWidget | None = None):
         super().__init__(parent)
@@ -69,14 +72,30 @@ class BackgroundPanel(QWidget):
         self._weights = dict(STAGE_WEIGHTS)
         self._stage = ""
         self._started = 0.0
+        self.grid: BackgroundGrid | None = None  # the sample points of step 1 (edited in the viewer)
+        self.grid_image: Path | None = None  # the image they were computed for
         self._timer = QTimer(self)
         self._timer.setInterval(150)
         self._timer.timeout.connect(self._poll)
 
         self.target_label = QLabel()
         self.target_label.setWordWrap(True)
-        self.run_button = QPushButton("선택한 이미지 배경 추출")
+        self.run_button = QPushButton("한 번에 실행 (자동 격자)")
+        self.run_button.setToolTip("격자 계산과 보정을 이어서 실행합니다. 격자를 직접 손보려면 아래 ① → ② 순서로 하세요")
         self.run_button.clicked.connect(self.run)
+        self.grid_button = QPushButton("① 격자 계산")
+        self.grid_button.setToolTip("배경으로 쓸 샘플 점을 자동으로 찾아 이미지 위에 표시합니다 (다항식·RBF). 아직 이미지는 바뀌지 않습니다")
+        self.grid_button.clicked.connect(self.run_grid)
+        self.apply_button = QPushButton("② 격자로 배경 보정")
+        self.apply_button.setToolTip("켜져 있는 격자 점으로 배경 곡면을 맞춰 이미지에서 빼고 *_bkg.fits로 저장합니다 (AI 모델은 격자 없이 바로 실행)")
+        self.apply_button.clicked.connect(self.run_apply)
+        self.clear_grid_button = QPushButton("격자 지우기")
+        self.clear_grid_button.clicked.connect(self.clear_grid)
+        self.edit_box = QCheckBox("격자 편집")
+        self.edit_box.setToolTip("이미지에서: 빈 곳 클릭=점 추가 · 점 끌기=이동 · 오른쪽 클릭=삭제 · 점 더블클릭=켜기/끄기 (빈 곳 끌기는 화면 이동)")
+        self.edit_box.toggled.connect(self.editModeChanged)
+        self.grid_label = QLabel()
+        self.grid_label.setWordWrap(True)
         self.colour_button = QPushButton("선택한 이미지 컬러 보정")
         self.colour_button.setToolTip("컬러(RGB) 합성 결과의 초록 치우침을 없앱니다: 하늘을 회색으로, 별을 흰색으로 맞춥니다")
         self.colour_button.clicked.connect(self.run_colour)
@@ -100,6 +119,7 @@ class BackgroundPanel(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addWidget(self.target_label)
         layout.addWidget(self._build_settings())
+        layout.addWidget(self._build_grid_group())
         layout.addLayout(run_row)
         layout.addWidget(self._build_colour_settings())
         layout.addWidget(self.colour_button)
@@ -177,6 +197,8 @@ class BackgroundPanel(QWidget):
         ai = model == "ai"
         self.order_spin.setEnabled(model == "polynomial")
         self.grid_spin.setEnabled(not ai)
+        if hasattr(self, "grid_button"):
+            self._sync_buttons()
         self.tolerance_spin.setEnabled(not ai)
         for widget in (self.ai_row, self.ai_status):
             widget.setVisible(ai)
@@ -215,6 +237,18 @@ class BackgroundPanel(QWidget):
             self.ai_model_edit.setText(name)
             self._ai_model_changed()
 
+    def _build_grid_group(self) -> QGroupBox:
+        box = QGroupBox("격자 방식 (다항식 · RBF)")
+        layout = QVBoxLayout(box)
+        top = QHBoxLayout()
+        top.addWidget(self.grid_button, 1)
+        top.addWidget(self.clear_grid_button)
+        layout.addLayout(top)
+        layout.addWidget(self.edit_box)
+        layout.addWidget(self.grid_label)
+        layout.addWidget(self.apply_button)
+        return box
+
     def _build_colour_settings(self) -> QGroupBox:
         box = QGroupBox("컬러 보정 (RGB 이미지)")
         layout = QVBoxLayout(box)
@@ -249,6 +283,8 @@ class BackgroundPanel(QWidget):
         return self._job is not None
 
     def _on_selection(self) -> None:
+        if self.grid is not None and self.library.selected_path() != self.grid_image:
+            self._set_grid(None, None)  # points belong to one image
         self._sync_buttons()
         if self.library.selected_path() is not None and not self.running and not self._blocked:
             prepare_worker()  # a run is likely next: have the worker process loaded and waiting
@@ -265,13 +301,67 @@ class BackgroundPanel(QWidget):
         self.target_label.setText(f"대상: {target.name}" if target else "대상: 라이브러리에서 이미지를 고르세요")
         self.target_label.setToolTip(str(target) if target else "")
         idle = not self.running and not self._blocked and target is not None
+        ai = self.model_box.currentData() == "ai"
         self.run_button.setEnabled(idle)
         self.colour_button.setEnabled(idle)
+        self.grid_button.setEnabled(idle and not ai)
+        self.apply_button.setEnabled(idle and (ai or (self.grid is not None and self.grid_image == target)))
+        self.clear_grid_button.setEnabled(self.grid is not None and not self.running)
+        self.edit_box.setEnabled(self.grid is not None)
+        self._refresh_grid_label()
         self.cancel_button.setEnabled(self.running)
         self.library.set_locked(self.running)
 
     def _warn(self, text: str) -> None:
         QMessageBox.warning(self, "시작할 수 없음", text)
+
+    # -- the sample grid ----------------------------------------------------------------------------------
+
+    @property
+    def edit_mode(self) -> bool:
+        return self.edit_box.isChecked() and self.grid is not None
+
+    def _set_grid(self, grid: BackgroundGrid | None, image: Path | None) -> None:
+        self.grid, self.grid_image = grid, image
+        if grid is None and self.edit_box.isChecked():
+            self.edit_box.setChecked(False)
+        self.gridChanged.emit()
+        self._sync_buttons()
+
+    def _refresh_grid_label(self) -> None:
+        if self.grid is None:
+            self.grid_label.setText("격자 없음: ① 격자 계산을 누르세요")
+        else:
+            self.grid_label.setText(f"점 {len(self.grid)}개 중 {self.grid.active}개 켜짐 (측정 상자 {self.grid.box}픽셀)")
+
+    def clear_grid(self) -> None:
+        self._set_grid(None, None)
+
+    # edits made in the viewer (image coordinates)
+    def grid_add(self, x: float, y: float) -> None:
+        if self.grid is not None:
+            self.grid.add(x, y)
+            self._grid_edited()
+
+    def grid_move(self, index: int, x: float, y: float) -> None:
+        if self.grid is not None and 0 <= index < len(self.grid):
+            self.grid.move(index, x, y)
+            self._grid_edited()
+
+    def grid_remove(self, index: int) -> None:
+        if self.grid is not None and 0 <= index < len(self.grid):
+            self.grid.remove(index)
+            self._grid_edited()
+
+    def grid_toggle(self, index: int) -> None:
+        if self.grid is not None and 0 <= index < len(self.grid):
+            self.grid.toggle(index)
+            self._grid_edited()
+
+    def _grid_edited(self) -> None:
+        self._refresh_grid_label()
+        self.gridChanged.emit()
+        self._sync_buttons()
 
     def _source(self, what: str) -> Path | None:
         """The selected library image if a job can start on it, else None (after telling the user why)."""
@@ -305,6 +395,35 @@ class BackgroundPanel(QWidget):
         targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
         self._launch("배경 추출", source, targets, "background", (source, settings, output, save_model),
                      AI_WEIGHTS if settings.model == "ai" else STAGE_WEIGHTS)
+
+    def run_grid(self) -> None:
+        """Step 1: compute the sample grid of the selected image and show it for editing."""
+        source = self._source("격자를 계산")
+        if source is None:
+            return
+        settings = self.background_settings()
+        if settings.model == "ai":
+            self._warn("AI 모델은 격자를 쓰지 않습니다. 곡면 모델을 다항식이나 RBF로 바꾸거나 '한 번에 실행'을 누르세요.")
+            return
+        self._launch("격자 계산", source, [], "background_grid", (source, settings), GRID_WEIGHTS)
+
+    def run_apply(self) -> None:
+        """Step 2: fit the surface through the (edited) grid and correct the image."""
+        if self.model_box.currentData() == "ai":
+            self.run()  # the AI model needs no grid
+            return
+        source = self._source("배경을 보정")
+        if source is None:
+            return
+        if self.grid is None or self.grid_image != source:
+            self._warn("먼저 '① 격자 계산'으로 이 이미지의 격자를 만드세요.")
+            return
+        settings = self.background_settings()
+        output = output_for(source)
+        save_model = self.save_model_box.isChecked()
+        targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
+        self._launch("배경 보정", source, targets, "background", (source, settings, output, save_model, self.grid.copy()),
+                     STAGE_WEIGHTS)
 
     def run_colour(self) -> None:
         """Colour-balance the selected library image (it must be RGB)."""
@@ -394,6 +513,12 @@ class BackgroundPanel(QWidget):
         self.progress.setValue(1000)
         for line in result.lines:
             self._log(line)
+        if result.kind == "background_grid":  # step 1 writes no file: the grid is kept for editing and step 2
+            self._set_grid(result.data, Path(result.open_path))
+            self.edit_box.setChecked(True)
+            self._log("  → 이미지 위의 점을 고친 뒤 '② 격자로 배경 보정'을 누르세요")
+            self.resultReady.emit(str(result.open_path))
+            return
         self.library.add_image(result.outputs[0])  # the library keeps the result, ready to be cleaned again
         self._log("  → 라이브러리에 추가했습니다")
         if result.open_path is not None:

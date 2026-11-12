@@ -11,7 +11,7 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 MIN_SCALE = 1 / 64
@@ -22,6 +22,11 @@ ZOOM_STEP = 1.25
 class ImageCanvas(QWidget):
     hovered = Signal(float, float)  # image coordinates under the cursor (nan, nan when it leaves)
     viewChanged = Signal()
+    # editing of the overlay points (image coordinates as displayed); the owner changes the data and sets the overlay again
+    pointAdded = Signal(float, float)
+    pointMoved = Signal(int, float, float)
+    pointRemoved = Signal(int)
+    pointToggled = Signal(int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -36,6 +41,15 @@ class ImageCanvas(QWidget):
         self._drag_from: QPointF | None = None
         self._background = QColor(24, 24, 24)
         self._placeholder = ""
+        self._overlay_xy = np.empty((0, 2))
+        self._overlay_on = np.empty(0, bool)
+        self._overlay_box = 0.0
+        self._edit_mode = False
+        self._drag_point = -1  # the overlay point being dragged
+        self._hover_point = -1  # the overlay point under the mouse (its measuring square is drawn)
+        self._drag_pos = QPointF()  # ... and where it is now (image coordinates)
+        self._press_pos: QPointF | None = None  # where a click on empty space started
+        self._press_moved = False
 
     @property
     def scale(self) -> float:
@@ -62,6 +76,41 @@ class ImageCanvas(QWidget):
             self.fit_to_window()
         else:
             self.update()
+
+    def set_overlay(self, xy: np.ndarray, enabled: np.ndarray, box: float) -> None:
+        """Points drawn over the image (image coordinates as displayed): a marker and the square `box` pixels wide
+        that is measured around it; switched-off points are drawn in red."""
+        self._overlay_xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+        self._overlay_on = np.asarray(enabled, dtype=bool)
+        self._overlay_box = float(box)
+        self._hover_point = -1
+        self.update()
+
+    def clear_overlay(self) -> None:
+        self._overlay_xy, self._overlay_on, self._drag_point, self._hover_point = np.empty((0, 2)), np.empty(0, bool), -1, -1
+        self.update()
+
+    @property
+    def has_overlay(self) -> bool:
+        return len(self._overlay_xy) > 0
+
+    def set_edit_mode(self, enabled: bool) -> None:
+        """While on: click empty space adds a point, drag a point moves it, right-click removes it, double-click
+        switches it on or off. (Dragging empty space still pans.)"""
+        self._edit_mode = bool(enabled)
+        self._drag_point, self._press_pos = -1, None
+        self.setCursor(Qt.CursorShape.CrossCursor) if self._edit_mode else self.unsetCursor()
+        self.update()
+
+    def _point_at(self, position: QPointF, radius: float = 12.0) -> int:
+        """The overlay point within `radius` screen pixels of a widget position (the closest), or -1."""
+        if not len(self._overlay_xy):
+            return -1
+        wx = (self._overlay_xy[:, 0] - self._center.x()) * self._scale + self.width() / 2
+        wy = (self._overlay_xy[:, 1] - self._center.y()) * self._scale + self.height() / 2
+        distance = np.hypot(wx - position.x(), wy - position.y())
+        index = int(np.argmin(distance))
+        return index if distance[index] <= radius else -1
 
     def set_placeholder(self, text: str) -> None:
         """The text shown in the middle while there is no image."""
@@ -177,6 +226,33 @@ class ImageCanvas(QWidget):
         target = QRectF(origin.x(), origin.y(), (x1 - x0) / rx * self._scale, (y1 - y0) / ry * self._scale)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._physical_scale() < 1.0)
         painter.drawImage(target, image)
+        self._paint_overlay(painter)
+
+    def _paint_overlay(self, painter: QPainter) -> None:
+        if not len(self._overlay_xy):
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        half = self._overlay_box * self._scale / 2
+        for index, (x, y) in enumerate(self._overlay_xy):
+            if index == self._drag_point:
+                x, y = self._drag_pos.x(), self._drag_pos.y()
+            centre = self.image_to_widget(x, y)
+            if not (-50 <= centre.x() <= self.width() + 50 and -50 <= centre.y() <= self.height() + 50):
+                continue
+            colour = QColor(90, 230, 130) if self._overlay_on[index] else QColor(240, 90, 90)
+            painter.setPen(QPen(colour, 1.5))
+            if half >= 4 and index in (self._hover_point, self._drag_point):  # the squares of all points would hide the image
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(QRectF(centre.x() - half, centre.y() - half, 2 * half, 2 * half))
+            if self._overlay_on[index]:
+                painter.setBrush(QColor(colour.red(), colour.green(), colour.blue(), 90))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(centre, 4.5, 4.5)
+            if not self._overlay_on[index]:
+                painter.drawLine(QPointF(centre.x() - 3.2, centre.y() - 3.2), QPointF(centre.x() + 3.2, centre.y() + 3.2))
+                painter.drawLine(QPointF(centre.x() - 3.2, centre.y() + 3.2), QPointF(centre.x() + 3.2, centre.y() - 3.2))
 
     def resizeEvent(self, event) -> None:
         if self._fit and self.has_image:
@@ -192,12 +268,38 @@ class ImageCanvas(QWidget):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
+        if self._edit_mode and self.has_image:
+            if event.button() == Qt.MouseButton.RightButton:
+                hit = self._point_at(event.position())
+                if hit >= 0:
+                    self.pointRemoved.emit(hit)
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                hit = self._point_at(event.position())
+                if hit >= 0:  # grab the point
+                    self._drag_point = hit
+                    self._drag_pos = self.widget_to_image(event.position().x(), event.position().y())
+                    self.update()
+                    return
+                self._press_pos, self._press_moved = event.position(), False
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_from = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, event) -> None:
         position = event.position()
+        if self._drag_point >= 0:
+            self._drag_pos = self.widget_to_image(position.x(), position.y())
+            self.update()
+            self.hovered.emit(self._drag_pos.x(), self._drag_pos.y())
+            return
+        if len(self._overlay_xy):
+            hit = self._point_at(position)
+            if hit != self._hover_point:
+                self._hover_point = hit
+                self.update()
+        if self._press_pos is not None and (position - self._press_pos).manhattanLength() > 4:
+            self._press_moved = True
         if self._drag_from is not None and self.has_image:
             delta = position - self._drag_from
             self._drag_from = position
@@ -211,15 +313,36 @@ class ImageCanvas(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._drag_point >= 0:
+                index, target = self._drag_point, self._drag_pos
+                self._drag_point = -1
+                start = self._overlay_xy[index]
+                if (target.x() - start[0]) ** 2 + (target.y() - start[1]) ** 2 >= 1.0:  # a click without a move changes nothing
+                    self.pointMoved.emit(index, target.x(), target.y())
+                self.update()
+            elif self._edit_mode and self._press_pos is not None and not self._press_moved and self.has_image:
+                point = self.widget_to_image(self._press_pos.x(), self._press_pos.y())
+                self.pointAdded.emit(point.x(), point.y())
+            self._press_pos = None
             self._drag_from = None
-            self.unsetCursor()
+            if self._edit_mode:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            else:
+                self.unsetCursor()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self.fit_to_window()
+            hit = self._point_at(event.position()) if self._edit_mode else -1
+            if hit >= 0:
+                self.pointToggled.emit(hit)
+            else:
+                self.fit_to_window()
 
     def leaveEvent(self, event) -> None:
         self.hovered.emit(math.nan, math.nan)
+        if self._hover_point >= 0:
+            self._hover_point = -1
+            self.update()
 
     def keyPressEvent(self, event) -> None:
         key = event.key()

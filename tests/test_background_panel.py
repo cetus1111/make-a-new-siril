@@ -184,7 +184,7 @@ def test_the_library_and_background_menus_follow_the_calibration_menu(qapp):
     assert [a.text() for a in window.menuBar().actions()] == ["파일", "보기", "보정", "라이브러리", "배경 추출", "컬러 보정"]
     library, background = (window.menuBar().actions()[i].menu() for i in (3, 4))
     assert [a.text() for a in library.actions()] == ["라이브러리에 저장", "라이브러리 보기"]
-    assert [a.text() for a in background.actions() if not a.isSeparator()] == ["선택한 이미지 배경 추출", "작업 취소"]
+    assert [a.text() for a in background.actions() if not a.isSeparator()] == ["① 격자 계산", "② 격자로 배경 보정", "선택한 이미지 배경 추출", "작업 취소"]
     colour = window.menuBar().actions()[5].menu()  # colour balance has a menu of its own
     assert [a.text() for a in colour.actions() if not a.isSeparator()] == ["선택한 이미지 컬러 보정", "작업 취소"]
     assert window.colour_run_action.statusTip() and colour.actions()[-1] is window.bg_cancel_action

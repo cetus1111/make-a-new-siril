@@ -14,6 +14,11 @@ leftovers). The gradient is estimated and removed in four steps:
 Everything works on the CPU and takes a second or two for a 24 MP image because only a subsample of the
 pixels is needed to measure a smooth surface. Colour images (channels first) are handled per channel.
 
+The work can also be done in two steps, as GraXpert does: `compute_grid` finds the sample points and decides
+which of them are background, the user may then add, move, remove and switch points, and `extract_from_grid` fits
+the surface through exactly the points that are switched on (no automatic rejection is applied to the user's
+choice) and corrects the image.
+
 The third model, "ai", replaces steps 1 to 3 by a neural network (a GraXpert background model, see
 `astrokit.ai_background`) that looks at the whole picture and answers with the sky surface; step 4 is the same.
 """
@@ -64,6 +69,62 @@ class Samples:
     y: np.ndarray
     level: np.ndarray
     used: np.ndarray
+
+
+@dataclass
+class BackgroundGrid:
+    """Sample points for the background surface, the same for every channel, in pixel coordinates of the image.
+
+    x, y: the centre of each point (x to the right, y down, in the array's own row order; a pixel k covers
+    [k, k + 1)). enabled: whether the point counts as background. box: the side, in pixels, of the square
+    around a point in which its background level is measured. size: (width, height) of the image the points
+    belong to.
+    """
+
+    x: np.ndarray
+    y: np.ndarray
+    enabled: np.ndarray
+    box: int
+    size: tuple[int, int]
+
+    def __len__(self) -> int:
+        return len(self.x)
+
+    @property
+    def active(self) -> int:
+        return int(np.count_nonzero(self.enabled))
+
+    def copy(self) -> BackgroundGrid:
+        return BackgroundGrid(self.x.copy(), self.y.copy(), self.enabled.copy(), self.box, self.size)
+
+    def add(self, x: float, y: float, enabled: bool = True) -> int:
+        """A new point (kept inside the image); returns its index."""
+        width, height = self.size
+        self.x = np.append(self.x, min(max(float(x), 0.0), float(width)))
+        self.y = np.append(self.y, min(max(float(y), 0.0), float(height)))
+        self.enabled = np.append(self.enabled, bool(enabled))
+        return len(self.x) - 1
+
+    def move(self, index: int, x: float, y: float) -> None:
+        width, height = self.size
+        self.x[index] = min(max(float(x), 0.0), float(width))
+        self.y[index] = min(max(float(y), 0.0), float(height))
+
+    def remove(self, index: int) -> None:
+        keep = np.arange(len(self.x)) != index
+        self.x, self.y, self.enabled = self.x[keep], self.y[keep], self.enabled[keep]
+
+    def toggle(self, index: int) -> bool:
+        self.enabled[index] = not self.enabled[index]
+        return bool(self.enabled[index])
+
+    def nearest(self, x: float, y: float) -> tuple[int, float]:
+        """(index, distance in pixels) of the point closest to (x, y); (-1, inf) without points."""
+        if not len(self.x):
+            return -1, float("inf")
+        distance = np.hypot(self.x - x, self.y - y)
+        index = int(np.argmin(distance))
+        return index, float(distance[index])
 
 
 @dataclass
@@ -235,6 +296,95 @@ def extract_background(image: np.ndarray, settings: BackgroundSettings | None = 
         corrected.append(result)
         backgrounds.append(surface)
         samples.append(cells)
+        skies.append(sky)
+        rmss.append(rms)
+    shape_back = (lambda arrays: arrays[0] if data.ndim == 2 else np.stack(arrays))
+    return BackgroundResult(shape_back(corrected).astype(np.float32), shape_back(backgrounds), samples, skies, rmss)
+
+
+def _measure_points(plane: np.ndarray, xs: np.ndarray, ys: np.ndarray, box: int) -> np.ndarray:
+    """The background level of `plane` in a square of side `box` around each point (clipped median; NaN if the
+    square lies mostly outside the stacked area)."""
+    height, width = plane.shape
+    step = max(1, int(round(np.sqrt(height * width / _WORKING_PIXELS))))
+    small = plane[::step, ::step]
+    sh, sw = small.shape
+    half = max(2, int(round(box / 2 / step)))
+    levels = np.full(len(xs), np.nan)
+    for k, (x, y) in enumerate(zip(xs, ys)):
+        cx, cy = int(x / step), int(y / step)
+        cell = small[max(0, cy - half):min(sh, cy + half + 1), max(0, cx - half):min(sw, cx + half + 1)]
+        if cell.size and np.isfinite(cell).sum() >= 0.5 * cell.size:
+            levels[k] = _clipped_median(cell.ravel())
+    return levels
+
+
+def compute_grid(image: np.ndarray, settings: BackgroundSettings | None = None, *, progress=None) -> BackgroundGrid:
+    """Step 1 of the two-step work: find the sample points and switch off those that are not background.
+
+    The cells are measured on the average of the channels (each divided by its own sky level, so a strongly
+    coloured sky does not favour one channel). Cells that stand out above the fitted surface (the target,
+    bright nebulosity, star clusters) are switched off; the user can switch them on again or move them.
+    """
+    settings = settings or BackgroundSettings()
+    if settings.model == "ai":
+        raise ValueError("AI 모델은 격자를 쓰지 않습니다. 다항식이나 RBF를 고르세요")
+    settings.validate()
+    data = np.asarray(image, dtype=np.float32)
+    if data.ndim not in (2, 3):
+        raise ValueError("image must be 2D (H, W) or 3D (channels, H, W)")
+    planes = data[None] if data.ndim == 2 else data
+    height, width = planes.shape[1:]
+    report = progress or (lambda *_: None)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sky = [float(np.nanmedian(p)) or 1.0 for p in planes]
+        luminance = np.mean([p / s for p, s in zip(planes, sky)], axis=0).astype(np.float32)
+    cells = _measure_cells(luminance, settings.grid, lambda done, total: report("sample", done, total))
+    report("fit", 0, 1)
+    _fit_samples(cells, width, height, settings)  # decides cells.used
+    box = int(round(max(height, width) / settings.grid))
+    report("fit", 1, 1)
+    return BackgroundGrid(cells.x.astype(np.float64), cells.y.astype(np.float64), cells.used.copy(), box, (width, height))
+
+
+def extract_from_grid(image: np.ndarray, grid: BackgroundGrid, settings: BackgroundSettings | None = None, *,
+                      progress=None) -> BackgroundResult:
+    """Step 2: fit the surface through the points that are switched on, exactly as given, and correct the image."""
+    settings = settings or BackgroundSettings()
+    if settings.model == "ai":
+        raise ValueError("AI 모델은 격자를 쓰지 않습니다")
+    settings.validate()
+    data = np.asarray(image, dtype=np.float32)
+    if data.ndim not in (2, 3):
+        raise ValueError("image must be 2D (H, W) or 3D (channels, H, W)")
+    planes = data[None] if data.ndim == 2 else data
+    height, width = planes.shape[1:]
+    if tuple(grid.size) != (width, height):
+        raise ValueError(f"격자는 {grid.size[0]}×{grid.size[1]} 이미지용입니다 (이 이미지는 {width}×{height})")
+    report = progress or (lambda *_: None)
+    # two points on the same pixel would make an RBF fit singular
+    _, first = np.unique(np.round(np.column_stack([grid.x, grid.y])), axis=0, return_index=True)
+    unique = np.zeros(len(grid), bool)
+    unique[first] = True
+    corrected, backgrounds, samples, skies, rmss = [], [], [], [], []
+    channels = len(planes)
+    for index, plane in enumerate(planes):
+        report("sample", index, channels)
+        levels = _measure_points(plane, grid.x, grid.y, grid.box)
+        usable = grid.enabled & unique & np.isfinite(levels)
+        need = _minimum_points(settings)
+        if usable.sum() < need:
+            raise ValueError(f"켜져 있는 격자 점이 {int(usable.sum())}개뿐입니다 (필요 {need}개 이상). 점을 더 켜거나 추가하거나 차수를 낮추세요")
+        x, y = _normalized(grid.x, grid.y, width, height)
+        report("fit", index, channels)
+        function = _fit_function(settings.model, settings.order, settings.smoothing, x[usable], y[usable], levels[usable])
+        rms = float(np.sqrt(np.mean((levels[usable] - function(x[usable], y[usable])) ** 2)))
+        surface = _surface(function, width, height)
+        report("apply", index, channels)
+        result, sky = _apply(plane, surface, settings.correction)
+        corrected.append(result)
+        backgrounds.append(surface)
+        samples.append(Samples(grid.x.copy(), grid.y.copy(), np.nan_to_num(levels, nan=0.0), usable))
         skies.append(sky)
         rmss.append(rms)
     shape_back = (lambda arrays: arrays[0] if data.ndim == 2 else np.stack(arrays))
