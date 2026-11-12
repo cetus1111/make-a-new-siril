@@ -70,6 +70,7 @@ class BatchMixin:
         self._weights = dict(job.weights)
         self._stage = ""
         self._started = time.monotonic()
+        self.status.setText(f"{self._batch_prefix()}시작하는 중…")
         self._job = self._make_job(job.task, job.args)
         self._job.start()
 

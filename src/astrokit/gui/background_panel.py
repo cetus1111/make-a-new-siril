@@ -33,7 +33,6 @@ from PySide6.QtWidgets import (
 from astrokit import ai_background
 from astrokit import settings as app_settings
 from astrokit.background import BackgroundGrid, BackgroundSettings
-from astrokit.colour import ColourSettings
 from astrokit.gui.batch import BatchJob, BatchMixin
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.wheel import block_wheel
@@ -45,7 +44,6 @@ CORRECTIONS = [("빼기 (빛 공해·달빛)", "subtract"), ("나누기 (비네�
 STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장",
                 "sky": "하늘 밝기 측정", "stars": "별 색 측정", "infer": "AI 배경 추정"}
 STAGE_WEIGHTS = {"sample": 35, "fit": 10, "apply": 35, "save": 20}
-COLOUR_WEIGHTS = {"sky": 25, "stars": 25, "apply": 30, "save": 20}
 GRID_WEIGHTS = {"sample": 75, "fit": 25}
 AI_WEIGHTS = {"infer": 60, "apply": 20, "save": 20}
 AI_MODEL_KEY = "ai_background_model"  # the model file chosen by hand, remembered in settings.json
@@ -53,10 +51,6 @@ AI_MODEL_KEY = "ai_background_model"  # the model file chosen by hand, remembere
 
 def output_for(source: Path) -> Path:
     return source.with_name(f"{source.stem}_bkg.fits")
-
-
-def colour_output_for(source: Path) -> Path:
-    return source.with_name(f"{source.stem}_color.fits")
 
 
 class BackgroundPanel(BatchMixin, QWidget):
@@ -98,9 +92,6 @@ class BackgroundPanel(BatchMixin, QWidget):
         self.edit_box.toggled.connect(self.editModeChanged)
         self.grid_label = QLabel()
         self.grid_label.setWordWrap(True)
-        self.colour_button = QPushButton("선택한 이미지 컬러 보정")
-        self.colour_button.setToolTip("컬러(RGB) 합성 결과의 초록 치우침을 없앱니다: 하늘을 회색으로, 별을 흰색으로 맞춥니다")
-        self.colour_button.clicked.connect(self.run_colour)
         self.cancel_button = QPushButton("취소")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel)
@@ -123,8 +114,6 @@ class BackgroundPanel(BatchMixin, QWidget):
         layout.addWidget(self._build_settings())
         layout.addWidget(self._build_grid_group())
         layout.addLayout(run_row)
-        layout.addWidget(self._build_colour_settings())
-        layout.addWidget(self.colour_button)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         layout.addWidget(self.log, 1)
@@ -251,23 +240,6 @@ class BackgroundPanel(BatchMixin, QWidget):
         layout.addWidget(self.apply_button)
         return box
 
-    def _build_colour_settings(self) -> QGroupBox:
-        box = QGroupBox("컬러 보정 (RGB 이미지)")
-        layout = QVBoxLayout(box)
-        self.neutralize_box = QCheckBox("하늘 중립화 (빈 하늘을 회색으로)")
-        self.neutralize_box.setChecked(True)
-        self.neutralize_box.setToolTip("채널마다 하늘 밝기를 초록 채널 수준으로 맞춥니다. 빛 공해의 색 치우침이 사라집니다")
-        self.white_box = QCheckBox("화이트밸런스 (평균적인 별을 흰색으로)")
-        self.white_box.setChecked(True)
-        self.white_box.setToolTip("빨강·파랑에 배율을 곱해 별들의 중간 색이 흰색이 되게 합니다.\n"
-                                  "별 목록과의 정밀한 비교(측광 색 보정)는 아니므로 색 취향에 맞게 이후에 조절하세요")
-        layout.addWidget(self.neutralize_box)
-        layout.addWidget(self.white_box)
-        return box
-
-    def colour_settings(self) -> ColourSettings:
-        return ColourSettings(neutralize=self.neutralize_box.isChecked(), white_balance=self.white_box.isChecked())
-
     def background_settings(self) -> BackgroundSettings:
         return BackgroundSettings(
             model=self.model_box.currentData(),
@@ -311,7 +283,6 @@ class BackgroundPanel(BatchMixin, QWidget):
         idle = not self.running and not self._blocked and target is not None
         ai = self.model_box.currentData() == "ai"
         self.run_button.setEnabled(idle)
-        self.colour_button.setEnabled(idle)
         self.grid_button.setEnabled(idle and not ai and single)  # the grid is edited by hand on one image
         self.apply_button.setEnabled(idle and (ai or (single and self.grid is not None and self.grid_image == target)))
         self.clear_grid_button.setEnabled(self.grid is not None and not self.running)
@@ -444,18 +415,6 @@ class BackgroundPanel(BatchMixin, QWidget):
         targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
         self._launch("배경 보정", source, targets, "background", (source, settings, output, save_model, self.grid.copy()),
                      STAGE_WEIGHTS)
-
-    def run_colour(self) -> None:
-        """Colour-balance the selected library images (they must be RGB)."""
-        sources = self._sources("컬러 보정")
-        if not sources:
-            return
-        settings = self.colour_settings()
-        if not (settings.neutralize or settings.white_balance):
-            self._warn("하늘 중립화나 화이트밸런스 중 하나는 선택하세요.")
-            return
-        self._start_batch([BatchJob("컬러 보정", source, [colour_output_for(source)], "colour",
-                                    (source, settings, colour_output_for(source)), COLOUR_WEIGHTS) for source in sources])
 
     def _launch(self, title: str, source: Path, targets: list[Path], task: str, args: tuple, weights: dict) -> None:
         """One job on one image (the grid steps)."""

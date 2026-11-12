@@ -527,10 +527,22 @@ def test_a_grid_belongs_to_one_selection(qapp, tmp_path):
 
 
 def test_colour_balance_runs_on_every_selected_image(qapp, tmp_path, monkeypatch, fake_tasks):
+    from astrokit.gui import colour_panel as colour_module
+    from astrokit.gui.colour_panel import ColourPanel
+
+    monkeypatch.setattr(colour_module, "TaskJob", FakeTask)
     silence(monkeypatch)
-    panel, library, paths = make_bg(tmp_path, "a.fits", "b.fits")
+    library = LibraryPanel(store=tmp_path / "lib.json")
+    paths = []
+    for name in ("a.fits", "b.fits"):
+        path = tmp_path / "images" / name
+        path.parent.mkdir(exist_ok=True)
+        write_fits(path, np.zeros((3, 12, 16), np.float32))
+        library.add_image(path)
+        paths.append(path)
+    panel = ColourPanel(library)
     select(library, 0, 1)
-    panel.run_colour()
+    panel.run()
     fake_tasks.instances[0].script = done_event("colour", paths[0].with_name("a_color.fits"))
     panel._poll()
     assert fake_tasks.instances[1].task == "colour" and fake_tasks.instances[1].args[0] == paths[1]

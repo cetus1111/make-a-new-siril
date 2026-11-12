@@ -62,10 +62,10 @@ def test_panel_settings_are_separate_per_tab(qapp):
     window.new_tab()
     a, b = window._tabs
     a.background.order_spin.setValue(5)
-    a.background.neutralize_box.setChecked(False)
+    a.colour.neutralize_box.setChecked(False)
     a.panel.low_spin.setValue(2.0)
     a.panel.interp_box.setCurrentIndex(2)
-    assert b.background.order_spin.value() == 3 and b.background.neutralize_box.isChecked()
+    assert b.background.order_spin.value() == 3 and b.colour.neutralize_box.isChecked()
     assert b.panel.low_spin.value() != 2.0 and b.panel.interp_box.currentIndex() != 2
 
 
@@ -201,7 +201,7 @@ def test_a_job_in_any_tab_blocks_every_other_tab_and_both_panel_kinds(qapp, monk
     b.background._job = Busy()  # tab 2 is running a background extraction
     b.background.runningChanged.emit(True)
     assert not a.panel.start_button.isEnabled() and not b.panel.start_button.isEnabled()
-    assert not a.background.colour_button.isEnabled() and window.bg_cancel_action.isEnabled()
+    assert not a.colour.run_button.isEnabled() and not a.denoise.run_button.isEnabled() and window.bg_cancel_action.isEnabled()
     cancelled = []
     b.background.cancel = lambda: cancelled.append(True)
     window.bg_cancel_action.trigger()

@@ -43,8 +43,9 @@ class WorkTab:
     named_from_data: bool = False  # True once the name was taken from the folder the frames came from
     image: Path | None = None  # the image this tab was showing in the viewer
     library: object = None  # the tab's own image library
-    background: object = None  # the tab's own background / colour panel
+    background: object = None  # the tab's own background-extraction panel
     denoise: object = None  # the tab's own noise-reduction panel
+    colour: object = None  # the tab's own colour-balance panel
     view: dict | None = None  # how the tab shows its image: stretch, linked channels, zoom ... (None: the defaults)
 
 

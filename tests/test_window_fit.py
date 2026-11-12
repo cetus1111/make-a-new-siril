@@ -83,7 +83,7 @@ def test_every_left_panel_keeps_all_its_controls_reachable(qapp):
     area = window.background_dock.widget()
     assert area.widget().height() >= panel.minimumSizeHint().height() - 5
     assert area.verticalScrollBar().maximum() > 0  # there is something to scroll to
-    area.ensureWidgetVisible(panel.colour_button)  # a control far down can be reached
+    area.ensureWidgetVisible(panel.log)  # the control at the very bottom can be reached
     qapp.processEvents()
     assert area.verticalScrollBar().value() > 0
     window.close()
