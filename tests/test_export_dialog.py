@@ -56,15 +56,28 @@ def test_the_chosen_depth_survives_a_change_of_format_when_possible(qapp):
     assert d.depth_box.currentData() == "uint8"  # JPEG cannot
 
 
-def test_the_extension_in_the_file_name_follows_the_format(qapp):
+def test_the_name_starts_as_the_images_name_and_the_extension_follows_the_format(qapp):
     d = dialog(qapp, name="내 은하", folder="C:/사진")
-    assert d.path_edit.text().endswith("내 은하.png")
+    assert d.name_edit.text() == "내 은하" and d.extension_label.text() == ".png" and d.path_edit.text() == "C:/사진"
+    assert d.path() == Path("C:/사진/내 은하.png")
     d.format_box.setCurrentIndex(d.format_box.findData("fits"))
-    assert d.path_edit.text().endswith("내 은하.fits") and d.path().suffix == ".fits"
+    assert d.extension_label.text() == ".fits" and d.path().name == "내 은하.fits"
     d.format_box.setCurrentIndex(d.format_box.findData("jpeg"))
-    assert d.path_edit.text().endswith("내 은하.jpg")
-    d.path_edit.setText("C:/사진/다른이름")
-    assert d.path().name == "다른이름.jpg"
+    assert d.extension_label.text() == ".jpg"
+    d.name_edit.setText("다른이름")
+    assert d.path() == Path("C:/사진/다른이름.jpg")  # the name can be changed; the folder stays
+    d.path_edit.setText("D:/내보내기")
+    assert d.path() == Path("D:/내보내기/다른이름.jpg")
+
+
+def test_an_extension_typed_by_hand_is_not_doubled_and_dots_in_a_name_stay(qapp):
+    d = dialog(qapp, name="x", folder="C:/o")
+    d.name_edit.setText("m51.PNG")
+    assert d.path().name == "m51.png"  # the typed extension is not doubled
+    d.format_box.setCurrentIndex(d.format_box.findData("tiff"))
+    assert d.path().name == "m51.tif"  # the format wins over the typed extension
+    d.name_edit.setText("M51 v2.1 최종")
+    assert d.path().name == "M51 v2.1 최종.tif"
 
 
 def test_the_range_choice_only_matters_for_linear_data_and_is_worded_for_the_number_type(qapp):
@@ -111,15 +124,27 @@ def test_an_empty_name_or_a_folder_is_refused_and_overwriting_is_asked(qapp, tmp
     warned = []
     monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text, *a: warned.append(text))
     d = ExportDialog(None, sample(), "x", str(tmp_path))
-    d.path_edit.setText("")
+    d.name_edit.setText("")
     d._accept()
     assert warned and d.result() != QDialog.DialogCode.Accepted
-    d.path_edit.setText(str(tmp_path))
+    (tmp_path / "x.png").mkdir()  # a folder already has the name of the file
+    d.name_edit.setText("x")
     d._accept()
     assert len(warned) == 2
+    d.name_edit.setText("a/b")
+    d._accept()
+    assert len(warned) == 3 and "/" in warned[-1]
+    d.name_edit.setText("x:y")
+    d._accept()
+    assert len(warned) == 4
+    (tmp_path / "x.png").rmdir()
+    d.path_edit.setText("")
+    d.name_edit.setText("x")
+    d._accept()
+    assert len(warned) == 5 and "폴더" in warned[-1]
+    d.path_edit.setText(str(tmp_path))
     existing = tmp_path / "x.png"
     existing.write_bytes(b"old")
-    d.path_edit.setText(str(existing))
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
     d._accept()
     assert d.result() != QDialog.DialogCode.Accepted
@@ -141,12 +166,16 @@ def test_the_choices_are_remembered_for_the_next_time(qapp, tmp_path, monkeypatc
     assert again.source_box.currentData() == "linear" and again.scaling_box.currentData() == "normalize"
 
 
-def test_browse_puts_the_chosen_file_in_the_box_with_the_right_extension(qapp, monkeypatch, tmp_path):
+def test_browse_chooses_the_folder_and_keeps_the_name(qapp, monkeypatch, tmp_path):
     d = ExportDialog(None, sample(), "x", str(tmp_path))
-    d.format_box.setCurrentIndex(d.format_box.findData("tiff"))
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "고른 파일.png"), ""))
+    d.name_edit.setText("내 이름")
+    other = tmp_path / "다른 폴더"
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(other))
     d.browse_button.click()
-    assert Path(d.path_edit.text()).name == "고른 파일.tif"  # the format wins over the typed extension
+    assert d.path_edit.text() == str(other) and d.path() == other / "내 이름.png"
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "")  # cancelled
+    d.browse_button.click()
+    assert d.path_edit.text() == str(other)
 
 
 # -- the viewer --------------------------------------------------------------------------------------------------

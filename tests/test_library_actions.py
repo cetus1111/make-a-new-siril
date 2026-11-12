@@ -300,6 +300,9 @@ class FakeExportDialog:
     def path(self):
         return self.answers["path"]
 
+    def stems(self):
+        return self.answers.get("stems") or list(self.record["names"])
+
 
 def patch_export(monkeypatch, answers):
     import astrokit.gui.viewer as viewer
@@ -405,7 +408,39 @@ def test_the_dialog_saves_several_images_into_a_folder(qapp, tmp_path, monkeypat
     again._accept()
     assert asked and "b.tif" in asked[0] and again.result() != QDialog.DialogCode.Accepted
     single = ExportDialog(None, data, "solo", str(tmp_path), names=["solo"])
-    assert Path(single.path_edit.text()).stem == "solo" and Path(single.path_edit.text()).parent == tmp_path  # one name: the ordinary dialog
+    assert single.name_edit.text() == "solo" and single.path_edit.text() == str(tmp_path)  # one name: the ordinary dialog
+
+
+def test_several_images_can_get_a_text_added_to_their_names(qapp, tmp_path, monkeypatch):
+    from astrokit.gui.export_dialog import ExportDialog
+
+    d = ExportDialog(None, np.zeros((10, 10), np.float32), "a", str(tmp_path), names=["a", "b"])
+    assert d.name_edit.text() == "" and d.stems() == ["a", "b"] and d.path() == tmp_path  # nothing typed: the names stay
+    d.name_edit.setText("_8bit")
+    assert d.stems() == ["a_8bit", "b_8bit"] and d.path() == tmp_path
+    (tmp_path / "b_8bit.png").write_bytes(b"old")  # the overwrite question uses the new names
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a: (asked.append(text), QMessageBox.StandardButton.No)[1])
+    d._accept()
+    assert asked and "b_8bit.png" in asked[0] and d.result() != QDialog.DialogCode.Accepted
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text, *a: warned.append(text))
+    d.name_edit.setText("a/b")
+    d._accept()
+    assert warned
+    twin = ExportDialog(None, np.zeros((10, 10), np.float32), "a", str(tmp_path), names=["a", "a"])  # the same name twice
+    twin._accept()
+    assert len(warned) == 2 and twin.result() != QDialog.DialogCode.Accepted
+
+
+def test_the_added_text_names_the_saved_files(qapp, tmp_path, monkeypatch):
+    window = ViewerWindow()
+    sources = [image(tmp_path, n) for n in ("a.fits", "b.fits")]
+    folder = tmp_path / "이름 바꿈"
+    patch_export(monkeypatch, {"settings": ExportSettings(format="png", depth="uint8", source="stretched"), "path": folder,
+                               "stems": ["a_작게", "b_작게"]})
+    assert window.export_library_images([str(p) for p in sources]) == 2
+    assert sorted(p.name for p in folder.iterdir()) == ["a_작게.png", "b_작게.png"]
 
 
 # -- batch runs of the panels -----------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""The dialog for saving the image on screen in another format: format, bit depth, what to write, and where."""
+"""The dialog for saving the image on screen in another format: name, format, bit depth, what to write, and where."""
 
 from __future__ import annotations
 
@@ -27,8 +27,7 @@ from astrokit.export import DEPTH_LABELS, DEPTHS, FORMAT_LABELS, FORMATS, SUFFIX
 
 SETTINGS_KEY = "export"
 SOURCE_LABELS = {"stretched": "화면에 보이는 모습 (현재 스트레치 적용)", "linear": "원본 데이터 (선형, 스트레치 없음)"}
-FILTERS = {"fits": "FITS 이미지 (*.fits *.fit *.fts)", "png": "PNG 이미지 (*.png)", "tiff": "TIFF 이미지 (*.tif *.tiff)",
-           "jpeg": "JPEG 이미지 (*.jpg *.jpeg)"}
+BAD_NAME_CHARACTERS = '\\/:*?"<>|'  # cannot be in a file name on Windows
 
 
 def _format_size(size: float) -> str:
@@ -40,7 +39,11 @@ def _format_size(size: float) -> str:
 
 
 class ExportDialog(QDialog):
-    """Asks how and where to save `data`; `settings()` and `path()` are valid after `exec()` returns accepted."""
+    """Asks how, under which name and where to save `data`; `settings()` and `path()` are valid after `exec()` returns accepted.
+
+    One image: `name_edit` is the file name (the extension follows the format), `path_edit` the folder.
+    Several images: `name_edit` is a text added to the end of every file's own name (empty: names stay as they are).
+    """
 
     def __init__(self, parent: QWidget | None, data: np.ndarray, name: str, folder: str, flip: bool = True,
                  names: list[str] | None = None):
@@ -72,17 +75,23 @@ class ExportDialog(QDialog):
         self.quality_spin = QSpinBox()
         self.quality_spin.setRange(1, 100)
         self.quality_spin.setValue(int(remembered.get("jpeg_quality", 95)))
-        self.path_edit = QLineEdit()
+        self.name_edit = QLineEdit()
+        self.extension_label = QLabel()
+        self.path_edit = QLineEdit()  # the folder
         self.browse_button = QPushButton("찾아보기…")
         self.warning = QLabel()
         self.warning.setWordWrap(True)
         self.warning.setStyleSheet("color: #e0a050;")
         self.size_label = QLabel()
 
+        name_row = QHBoxLayout()
+        name_row.addWidget(self.name_edit, 1)
+        name_row.addWidget(self.extension_label)
         path_row = QHBoxLayout()
         path_row.addWidget(self.path_edit, 1)
         path_row.addWidget(self.browse_button)
         form = QFormLayout()
+        form.addRow("이름 뒤에 덧붙일 글" if self._batch else "파일 이름", name_row)
         form.addRow("형식", self.format_box)
         form.addRow("비트 수", self.depth_box)
         form.addRow("저장할 내용", self.source_box)
@@ -90,7 +99,7 @@ class ExportDialog(QDialog):
         form.addRow(self.scaling_label, self.scaling_box)
         self.quality_label = QLabel("JPEG 화질")
         form.addRow(self.quality_label, self.quality_spin)
-        form.addRow("저장 폴더" if self._batch else "저장 위치", path_row)
+        form.addRow("저장 폴더", path_row)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("저장")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
@@ -105,10 +114,13 @@ class ExportDialog(QDialog):
         self._fill_depths(remembered.get("depth"))
         self.source_box.setCurrentIndex(max(0, self.source_box.findData(remembered.get("source", "stretched"))))
         self._fill_scalings(remembered.get("scaling"))
-        self._folder = folder
-        self._name = name
-        self.path_edit.setText(folder if self._batch else (str(Path(folder) / name) if folder else name))
-        self._fix_extension()
+        self.path_edit.setText(folder)
+        if self._batch:
+            self.name_edit.setPlaceholderText("예: _8bit  (비워 두면 원래 이름 그대로)")
+        else:
+            self.name_edit.setText(name)
+            self.name_edit.selectAll()
+        self._show_extension()
         self.format_box.currentIndexChanged.connect(self._on_format)
         self.depth_box.currentIndexChanged.connect(self._on_depth)
         self.source_box.currentIndexChanged.connect(self._on_source)
@@ -144,7 +156,7 @@ class ExportDialog(QDialog):
     def _on_format(self) -> None:
         self._fill_depths()
         self._fill_scalings()
-        self._fix_extension()
+        self._show_extension()
         self._refresh()
 
     def _on_depth(self) -> None:
@@ -160,22 +172,25 @@ class ExportDialog(QDialog):
             source=self.source_box.currentData(), scaling=self.scaling_box.currentData(),
             jpeg_quality=self.quality_spin.value(), flip=self._flip)
 
+    def _stem(self) -> str:
+        """The typed file name without a format extension (a '.png' typed by hand is not doubled)."""
+        text = self.name_edit.text().strip()
+        known = {s for suffixes in export._ACCEPTED_SUFFIXES.values() for s in suffixes}
+        return text[: -len(Path(text).suffix)] if Path(text).suffix.lower() in known else text
+
     def path(self) -> Path:
         """The file to write, or (for several images) the folder to write them in."""
+        folder = Path(self.path_edit.text().strip())
         if self._batch:
-            return Path(self.path_edit.text().strip())
-        return export.with_suffix(self.path_edit.text().strip(), self.format_box.currentData())
+            return folder
+        return export.with_suffix(folder / self._stem(), self.format_box.currentData())
 
-    def _fix_extension(self) -> None:
-        text = self.path_edit.text().strip()
-        if text and not self._batch:
-            self.path_edit.setText(str(export.with_suffix(self._strip_known_suffix(text), self.format_box.currentData())))
+    def stems(self) -> list[str]:
+        """The names (without extension) of the files written for several images: each own name plus the typed text."""
+        return [name + self.name_edit.text().strip() for name in self._names]
 
-    @staticmethod
-    def _strip_known_suffix(text: str) -> str:
-        path = Path(text)
-        known = {s for suffixes in export._ACCEPTED_SUFFIXES.values() for s in suffixes}
-        return str(path.with_suffix("")) if path.suffix.lower() in known else text
+    def _show_extension(self) -> None:
+        self.extension_label.setText(export.SUFFIXES[self.format_box.currentData()])
 
     def _refresh(self) -> None:
         settings = self.settings()
@@ -207,39 +222,43 @@ class ExportDialog(QDialog):
     # -- the file -----------------------------------------------------------------------------------------
 
     def _browse(self) -> None:
-        if self._batch:
-            folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.path_edit.text().strip() or app_settings.start_folder())
-            if folder:
-                self.path_edit.setText(folder)
-            return
-        fmt = self.format_box.currentData()
-        start = self.path_edit.text().strip() or app_settings.start_folder()
-        name, _ = QFileDialog.getSaveFileName(self, "저장할 파일", start, FILTERS[fmt])
-        if name:
-            self.path_edit.setText(name)
-            self._fix_extension()
+        folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.path_edit.text().strip() or app_settings.start_folder())
+        if folder:
+            self.path_edit.setText(folder)
 
     def _accept(self) -> None:
-        text = self.path_edit.text().strip()
-        if not text:
+        folder_text = self.path_edit.text().strip()
+        text = self.name_edit.text().strip()
+        if not self._batch and not self._stem():
             QMessageBox.warning(self, "저장할 수 없음", "저장할 파일 이름을 입력하세요.")
             return
-        target = self.path()
+        if any(ch in text for ch in BAD_NAME_CHARACTERS):
+            QMessageBox.warning(self, "저장할 수 없음", f"파일 이름에는 {' '.join(BAD_NAME_CHARACTERS)} 문자를 쓸 수 없습니다.")
+            return
+        if not folder_text:
+            QMessageBox.warning(self, "저장할 수 없음", "저장할 폴더를 입력하세요.")
+            return
+        folder = Path(folder_text)
+        if folder.exists() and not folder.is_dir():
+            QMessageBox.warning(self, "저장할 수 없음", "폴더 이름이 이미 다른 파일로 있습니다.")
+            return
+        suffix = export.SUFFIXES[self.format_box.currentData()]
         if self._batch:
-            if target.exists() and not target.is_dir():
-                QMessageBox.warning(self, "저장할 수 없음", "폴더 이름이 이미 다른 파일로 있습니다.")
+            stems = self.stems()
+            if len(set(stems)) != len(stems):
+                QMessageBox.warning(self, "저장할 수 없음", "같은 이름이 여러 개 생깁니다. 덧붙일 글을 확인하세요.")
                 return
-            suffix = export.SUFFIXES[self.format_box.currentData()]
-            existing = [n for n in self._names if (target / (n + suffix)).exists()]
+            existing = [n + suffix for n in stems if (folder / (n + suffix)).exists()]
             if existing and QMessageBox.question(
-                    self, "덮어쓰기", f"{existing[0]}{suffix}" + (f" 외 {len(existing) - 1}개 파일" if len(existing) > 1 else "")
+                    self, "덮어쓰기", existing[0] + (f" 외 {len(existing) - 1}개 파일" if len(existing) > 1 else "")
                     + "이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
                 return
             self._remember()
             self.accept()
             return
-        if Path(text).is_dir() or target.is_dir():
-            QMessageBox.warning(self, "저장할 수 없음", "폴더가 아니라 파일 이름을 입력하세요.")
+        target = self.path()
+        if target.is_dir():
+            QMessageBox.warning(self, "저장할 수 없음", "같은 이름의 폴더가 이미 있습니다. 다른 이름을 입력하세요.")
             return
         if target.exists() and QMessageBox.question(self, "덮어쓰기", f"{target.name}이(가) 이미 있습니다. 덮어쓸까요?") != QMessageBox.StandardButton.Yes:
             return

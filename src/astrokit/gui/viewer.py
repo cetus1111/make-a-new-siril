@@ -689,6 +689,7 @@ class ViewerWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return 0
         settings, target = dialog.settings(), dialog.path()
+        stems = dialog.stems() if len(files) > 1 else []  # the name each file is saved under
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         saved, notes, failed = [], [], []
         try:
@@ -707,7 +708,7 @@ class ViewerWindow(QMainWindow):
                             black, white, mid = display.auto_stretch_params(stats, True, display.TARGET_BACKGROUND)
                             visible = display.stretch_unit(image.data, black, white, "mtf", mid)
                     one = dataclasses.replace(settings, flip=flip)
-                    destination = target if len(files) == 1 else target / source.stem
+                    destination = target if len(files) == 1 else target / stems[index]
                     report = export.export_image(destination, image.data, image.header, one, visible)
                     saved.append(report)
                     notes += [f"{source.name}: {note}" for note in report.notes]
