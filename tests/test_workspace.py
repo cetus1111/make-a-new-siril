@@ -145,7 +145,7 @@ def test_the_file_menu_sets_shows_and_clears_the_workspace(qapp, tmp_path, monke
     window = ViewerWindow()
     assert window.menuBar().actions()[0].menu().actions()[0] is window.open_action
     texts = [a.text() for a in window.menuBar().actions()[0].menu().actions() if not a.isSeparator()]
-    assert texts == ["열기…", "작업 폴더 설정…", "작업 폴더 열기", "작업 폴더 해제", "종료"]
+    assert texts == ["열기…", "새 작업 탭", "탭 이름 바꾸기…", "탭 닫기", "작업 폴더 설정…", "작업 폴더 열기", "작업 폴더 해제", "종료"]
     assert "설정 안 됨" in window._workspace_label.text() and not window.workspace_open_action.isEnabled()
     space = tmp_path / "내 작업 공간"
     space.mkdir()

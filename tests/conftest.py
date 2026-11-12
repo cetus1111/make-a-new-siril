@@ -7,6 +7,13 @@ import pytest
 # The image library is remembered in a file; tests must never touch the real one.
 os.environ["ASTROKIT_DATA_DIR"] = tempfile.mkdtemp(prefix="astrokit_test_data_")
 
+
+@pytest.fixture(autouse=True)
+def private_data_dir(monkeypatch):
+    """Every test gets its own settings/library folder, so what one test saves never shows up in another."""
+    monkeypatch.setenv("ASTROKIT_DATA_DIR", tempfile.mkdtemp(prefix="astrokit_test_data_"))
+
+
 _PANEL_MODULES = ("astrokit.gui.pipeline_panel", "astrokit.gui.background_panel")
 
 

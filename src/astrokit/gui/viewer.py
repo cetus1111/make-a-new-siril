@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
+from astropy.io import fits
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
@@ -16,11 +17,13 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QFileDialog,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
     QSlider,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -33,6 +36,7 @@ from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.background_panel import BackgroundPanel
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
+from astrokit.gui.work_tabs import WorkTab, WorkTabBar, blank_name, suggest_tab_name, unique_name
 from astrokit.gui.wheel import block_wheel
 from astrokit.io import read_fits
 
@@ -71,6 +75,11 @@ class HistogramPanel(pg.PlotWidget):
             for c, color in zip(counts, colors)
         ]
         self.setXRange(float(edges[0]), float(edges[-1]), padding=0.0)
+
+    def clear(self) -> None:
+        for curve in self._curves:
+            self.removeItem(curve)
+        self._curves = []
 
     def set_range(self, black: float, white: float) -> None:
         self._silent = True
@@ -136,7 +145,16 @@ class ViewerWindow(QMainWindow):
         self.resize(1280, 860)
         self.setAcceptDrops(True)
         self.canvas = ImageCanvas()
-        self.setCentralWidget(self.canvas)
+        self.work_bar = WorkTabBar()  # the work tabs sit under the image
+        centre = QWidget()
+        centre_layout = QVBoxLayout(centre)
+        centre_layout.setContentsMargins(0, 0, 0, 0)
+        centre_layout.setSpacing(0)
+        centre_layout.addWidget(self.canvas, 1)
+        centre_layout.addWidget(self.work_bar)
+        self.setCentralWidget(centre)
+        self._tabs: list[WorkTab] = []
+        self._shown_tab: WorkTab | None = None  # the tab whose panel and image are on screen
 
         self._image: np.ndarray | None = None
         self._header = None
@@ -162,6 +180,8 @@ class ViewerWindow(QMainWindow):
         self.canvas.viewChanged.connect(self._show_zoom)
         self._sync_strength()
         self._refresh_workspace()
+        self._connect_work_bar()
+        self.new_tab()
 
     def _build_actions(self) -> None:
         self.open_action = QAction("열기…", self)
@@ -178,6 +198,21 @@ class ViewerWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         file_menu = self.menuBar().addMenu("파일")
         file_menu.addAction(self.open_action)
+        file_menu.addSeparator()
+        self.new_tab_action = QAction("새 작업 탭", self)
+        self.new_tab_action.setShortcut(QKeySequence("Ctrl+T"))
+        self.new_tab_action.setStatusTip("다른 이미지를 따로 보정할 수 있도록 작업 탭을 하나 더 만듭니다")
+        self.new_tab_action.triggered.connect(lambda: self.new_tab())
+        self.rename_tab_action = QAction("탭 이름 바꾸기…", self)
+        self.rename_tab_action.setShortcut(QKeySequence("F2"))
+        self.rename_tab_action.setStatusTip("지금 탭의 이름을 바꿉니다 (탭을 더블클릭해도 됩니다)")
+        self.rename_tab_action.triggered.connect(lambda: self.rename_tab(self.work_bar.current()))
+        self.close_tab_action = QAction("탭 닫기", self)
+        self.close_tab_action.setShortcut(QKeySequence("Ctrl+W"))
+        self.close_tab_action.setStatusTip("지금 작업 탭을 닫습니다 (마지막 탭은 닫을 수 없습니다)")
+        self.close_tab_action.triggered.connect(lambda: self.close_tab(self.work_bar.current()))
+        for action in (self.new_tab_action, self.rename_tab_action, self.close_tab_action):
+            file_menu.addAction(action)
         file_menu.addSeparator()
         self.workspace_action = QAction("작업 폴더 설정…", self)
         self.workspace_action.setStatusTip("파일 선택 창이 처음 열리는 폴더이자, 결과가 저장되는 기본 위치를 정합니다")
@@ -242,10 +277,9 @@ class ViewerWindow(QMainWindow):
         self.resizeDocks([self.histogram_dock], [330], Qt.Orientation.Horizontal)
         self.splitDockWidget(self.histogram_dock, self.header_dock, Qt.Orientation.Vertical)
 
-        self.pipeline_panel = PipelinePanel()
-        self.pipeline_panel.resultReady.connect(self.open_path)
+        self.pipeline_stack = QStackedWidget()  # one PipelinePanel per work tab, the current tab's on top
         self.pipeline_dock = QDockWidget("보정·정렬·합성", self)
-        self.pipeline_dock.setWidget(self.pipeline_panel)
+        self.pipeline_dock.setWidget(self.pipeline_stack)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.pipeline_dock)
         self.view_menu.addAction(self.pipeline_dock.toggleViewAction())
         self.resizeDocks([self.pipeline_dock], [390], Qt.Orientation.Horizontal)
@@ -282,18 +316,16 @@ class ViewerWindow(QMainWindow):
         self.all_action.triggered.connect(self._run_all)
         self.cancel_action = QAction("작업 취소", self)
         self.cancel_action.setEnabled(False)
-        self.cancel_action.triggered.connect(self.pipeline_panel.cancel)
+        self.cancel_action.triggered.connect(self._cancel_pipeline)
         menu.addAction(self.all_action)
         menu.addSeparator()
         menu.addAction(self.cancel_action)
-        self.pipeline_panel.runningChanged.connect(self._on_job_running)
 
     def _build_background_menu(self) -> None:
         """The 배경 추출 menu works on the image library: results pile up there and any of them can be cleaned."""
         # the image library is its own panel, on the right beside the FITS header; the settings stay on the left
         self.library_panel = LibraryPanel()
         self.library_panel.openRequested.connect(self.open_path)
-        self.pipeline_panel.imageSaved.connect(self.library_panel.add_image)
         self.library_dock = QDockWidget("라이브러리", self)
         self.library_dock.setWidget(self.library_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.library_dock)
@@ -365,6 +397,112 @@ class ViewerWindow(QMainWindow):
         self._show_library_panel()
         self.library_panel.add_image(self._path)
 
+    # -- work tabs ----------------------------------------------------------------------------------------
+
+    @property
+    def pipeline_panel(self) -> PipelinePanel:
+        """The panel of the tab that is showing."""
+        return self._tabs[self.work_bar.current()].panel
+
+    def _connect_work_bar(self) -> None:
+        self.work_bar.currentChanged.connect(self._on_tab_changed)
+        self.work_bar.newRequested.connect(lambda: self.new_tab())
+        self.work_bar.renameRequested.connect(self.rename_tab)
+        self.work_bar.closeRequested.connect(self.close_tab)
+        self.work_bar.tabMoved.connect(lambda src, dst: self._tabs.insert(dst, self._tabs.pop(src)))
+
+    def tab_names(self) -> list[str]:
+        return [tab.name for tab in self._tabs]
+
+    def new_tab(self, name: str | None = None, select: bool = True) -> WorkTab:
+        """Add a work tab. Without a name it is 새탭1, 새탭2, ... until frames are added to it."""
+        panel = PipelinePanel()
+        tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
+                      auto_named=name is None, named_from_data=name is not None)
+        panel.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
+        panel.imageSaved.connect(self.library_panel.add_image)
+        panel.runningChanged.connect(self._on_job_running)
+        for kind in ("light", "dark", "flat", "bias"):
+            panel.lists[kind].changed.connect(lambda t=tab: self._name_tab_from_data(t))
+        self._tabs.append(tab)
+        self.pipeline_stack.addWidget(panel)
+        index = self.work_bar.add_tab(tab.name)
+        if select:
+            self.work_bar.set_current(index)
+        if self._shown_tab is None:
+            self._on_tab_changed(self.work_bar.current())
+        self._on_job_running()
+        return tab
+
+    def _on_tab_changed(self, index: int) -> None:
+        if not 0 <= index < len(self._tabs):
+            return
+        tab = self._tabs[index]
+        if tab is self._shown_tab:
+            return
+        self._shown_tab = tab
+        self.pipeline_stack.setCurrentWidget(tab.panel)
+        if tab.image is not None and tab.image.is_file():
+            self.open_path(tab.image)
+        else:
+            self.clear_image()
+        self._on_job_running()
+
+    def _on_tab_result(self, tab: WorkTab, path) -> None:
+        """A result is shown at once in the tab that is showing; another tab shows it when it is selected."""
+        tab.image = Path(path)
+        if tab is self._shown_tab:
+            self.open_path(path)
+
+    def _name_tab_from_data(self, tab: WorkTab) -> None:
+        """The first frames added to a tab name it after their folder (unless the user named it already)."""
+        if not tab.auto_named or tab.named_from_data:
+            return
+        for kind in ("light", "dark", "flat", "bias"):
+            name = suggest_tab_name(tab.panel.lists[kind].paths())
+            if name:
+                tab.named_from_data = True
+                self._set_tab_name(tab, name)
+                return
+
+    def _set_tab_name(self, tab: WorkTab, name: str) -> None:
+        others = [t.name for t in self._tabs if t is not tab]
+        tab.name = unique_name(name, others)
+        self.work_bar.set_name(self._tabs.index(tab), tab.name)
+
+    def rename_tab(self, index: int) -> None:
+        if not 0 <= index < len(self._tabs):
+            return
+        tab = self._tabs[index]
+        text, accepted = QInputDialog.getText(self, "탭 이름 바꾸기", "새 이름:", text=tab.name)
+        text = text.strip()
+        if accepted and text and text != tab.name:
+            tab.auto_named = False  # the user's name stays as typed
+            self._set_tab_name(tab, text)
+
+    def close_tab(self, index: int) -> None:
+        if len(self._tabs) <= 1 or not 0 <= index < len(self._tabs):
+            return
+        tab = self._tabs[index]
+        if tab.panel.running:
+            QMessageBox.warning(self, "탭을 닫을 수 없음", f"'{tab.name}' 탭에서 작업이 진행 중입니다. 먼저 취소하세요.")
+            return
+        has_data = any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists)
+        if has_data and QMessageBox.question(
+            self, "탭 닫기", f"'{tab.name}' 탭을 닫으면 이 탭의 프레임 목록과 설정이 사라집니다 (파일은 지워지지 않습니다). 닫을까요?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        was_shown = tab is self._shown_tab
+        self._tabs.pop(index)
+        if was_shown:
+            self._shown_tab = None  # the tab bar picks a neighbour; _on_tab_changed then shows it
+        self.pipeline_stack.removeWidget(tab.panel)
+        tab.panel.deleteLater()
+        self.work_bar.remove_tab(index)
+        if was_shown and self._shown_tab is None:
+            self._on_tab_changed(self.work_bar.current())
+        self._on_job_running()
+
     def _show_pipeline_panel(self) -> None:
         self.pipeline_dock.show()
         self.pipeline_dock.raise_()
@@ -379,15 +517,22 @@ class ViewerWindow(QMainWindow):
 
     def _on_job_running(self, _running: bool = False) -> None:
         """One job at a time: while either panel runs, the other one cannot start."""
-        pipeline, background = self.pipeline_panel.running, self.background_panel.running
+        panels = [tab.panel for tab in self._tabs]
+        pipeline, background = any(p.running for p in panels), self.background_panel.running
         for action in (*self.step_actions.values(), self.all_action):
             action.setEnabled(not pipeline and not background)
         self.cancel_action.setEnabled(pipeline)
         self.bg_run_action.setEnabled(not pipeline and not background)
         self.colour_run_action.setEnabled(not pipeline and not background)
         self.bg_cancel_action.setEnabled(background)
-        self.pipeline_panel.set_blocked(background)
+        for panel in panels:  # a tab cannot start while any other tab, or the background panel, is working
+            panel.set_blocked(background or any(other.running for other in panels if other is not panel))
         self.background_panel.set_blocked(pipeline)
+
+    def _cancel_pipeline(self) -> None:
+        for tab in self._tabs:
+            if tab.panel.running:
+                tab.panel.cancel()
 
     def _build_status(self) -> None:
         self._info = QLabel("파일을 열거나 여기로 끌어다 놓으세요")
@@ -414,7 +559,8 @@ class ViewerWindow(QMainWindow):
             self._info.setText(str(error))
             return
         self._refresh_workspace()
-        self.pipeline_panel._suggest_output_folder()  # an empty or automatic output folder follows the new workspace
+        for tab in self._tabs:  # an empty or automatic output folder follows the new workspace
+            tab.panel._suggest_output_folder()
 
     def clear_workspace(self) -> None:
         app_settings.set_workspace(None)
@@ -463,9 +609,21 @@ class ViewerWindow(QMainWindow):
         kind = "RGB" if planes.shape[0] == 3 else "모노"
         self._info.setText(f"{path.name}    {planes.shape[2]} × {planes.shape[1]}    {self._image.dtype}    {kind}")
         self.setWindowTitle(f"{path.name} — Astrokit 뷰어")
+        if self._shown_tab is not None:
+            self._shown_tab.image = path  # each tab remembers its own image
         self._render()
         self.canvas.setFocus()
         return True
+
+    def clear_image(self) -> None:
+        """Show nothing (a tab without an image)."""
+        self._image = self._header = self._stats = self._path = None
+        self.canvas.clear()
+        self.histogram.clear()
+        self.header_panel.set_header(fits.Header())
+        self._info.setText("파일을 열거나 여기로 끌어다 놓으세요")
+        self._hover.setText("")
+        self.setWindowTitle("Astrokit 뷰어")
 
     def _params(self):
         stats = self._stats
@@ -574,11 +732,12 @@ class ViewerWindow(QMainWindow):
             self.open_path(paths[0])
 
     def closeEvent(self, event) -> None:
-        if (self.pipeline_panel.running or self.background_panel.running) and QMessageBox.question(
+        if (any(tab.panel.running for tab in self._tabs) or self.background_panel.running) and QMessageBox.question(
             self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
             return
         self.background_panel.shutdown()
-        self.pipeline_panel.shutdown()
+        for tab in self._tabs:
+            tab.panel.shutdown()
         super().closeEvent(event)
