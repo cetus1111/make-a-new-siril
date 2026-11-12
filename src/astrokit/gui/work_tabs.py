@@ -42,6 +42,7 @@ class WorkTab:
     image: Path | None = None  # the image this tab was showing in the viewer
     library: object = None  # the tab's own image library
     background: object = None  # the tab's own background / colour panel
+    denoise: object = None  # the tab's own noise-reduction panel
     view: dict | None = None  # how the tab shows its image: stretch, linked channels, zoom ... (None: the defaults)
 
 

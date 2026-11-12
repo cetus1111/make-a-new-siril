@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from astrokit import settings as app_settings
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
+from astrokit.gui.denoise_panel import DenoisePanel
 from astrokit.gui.background_panel import BackgroundPanel
 from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
@@ -383,6 +384,25 @@ class ViewerWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.bg_cancel_action)
 
+        # noise reduction comes after the background and before the colour balance, like the work itself
+        self.denoise_stack = QStackedWidget()  # every work tab has its own noise-reduction settings
+        self.denoise_dock = QDockWidget("노이즈 제거", self)
+        self.denoise_dock.setWidget(self.denoise_stack)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.denoise_dock)
+        self.tabifyDockWidget(self.background_dock, self.denoise_dock)
+        self.pipeline_dock.raise_()
+        self.view_menu.addAction(self.denoise_dock.toggleViewAction())
+        self.denoise_menu = self.menuBar().addMenu("노이즈 제거")
+        self.denoise_run_action = QAction("선택한 이미지 노이즈 제거", self)
+        self.denoise_run_action.setStatusTip("라이브러리에서 고른 이미지의 노이즈를 줄여 *_dn.fits로 저장하고 라이브러리에 추가합니다 (AI 모델 또는 웨이블릿)")
+        self.denoise_run_action.triggered.connect(self._run_denoise)
+        self.denoise_cancel_action = QAction("작업 취소", self)
+        self.denoise_cancel_action.setEnabled(False)
+        self.denoise_cancel_action.triggered.connect(self._cancel_denoise)
+        self.denoise_menu.addAction(self.denoise_run_action)
+        self.denoise_menu.addSeparator()
+        self.denoise_menu.addAction(self.denoise_cancel_action)
+
         # colour balance has its own menu; it runs from the same panel and library, so it shares the cancel action
         self.colour_menu = self.menuBar().addMenu("컬러 보정")
         self.colour_menu.addAction(self.colour_run_action)
@@ -408,6 +428,16 @@ class ViewerWindow(QMainWindow):
     def _run_grid_apply(self) -> None:
         self._show_background_panel()
         self.background_panel.run_apply()
+
+    def _run_denoise(self) -> None:
+        self.denoise_dock.show()
+        self.denoise_dock.raise_()
+        self.denoise_panel.run()
+
+    def _cancel_denoise(self) -> None:
+        for tab in self._tabs:
+            if tab.denoise.running:
+                tab.denoise.cancel()
 
     def _run_colour(self) -> None:
         self._show_background_panel()
@@ -474,6 +504,10 @@ class ViewerWindow(QMainWindow):
     def background_panel(self) -> BackgroundPanel:
         return self._tabs[self.work_bar.current()].background
 
+    @property
+    def denoise_panel(self) -> DenoisePanel:
+        return self._tabs[self.work_bar.current()].denoise
+
     def _connect_work_bar(self) -> None:
         self.work_bar.currentChanged.connect(self._on_tab_changed)
         self.work_bar.newRequested.connect(lambda: self.new_tab())
@@ -492,6 +526,7 @@ class ViewerWindow(QMainWindow):
         panel = PipelinePanel()
         library = LibraryPanel(remember=False)
         background = BackgroundPanel(library)
+        denoise = DenoisePanel(library)
         if saved:
             tab = WorkTab(panel, str(saved.get("name") or blank_name(self.tab_names())),
                           auto_named=bool(saved.get("auto_named", True)), named_from_data=bool(saved.get("named_from_data")))
@@ -501,13 +536,15 @@ class ViewerWindow(QMainWindow):
         else:
             tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
                           auto_named=name is None, named_from_data=name is not None)
-        tab.library, tab.background = library, background
+        tab.library, tab.background, tab.denoise = library, background, denoise
         panel.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         background.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         panel.imageSaved.connect(library.add_image)  # a finished stack goes into this tab's library
         library.openRequested.connect(self.open_path)
         panel.runningChanged.connect(self._on_job_running)
         background.runningChanged.connect(self._on_job_running)
+        denoise.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
+        denoise.runningChanged.connect(self._on_job_running)
         background.gridChanged.connect(lambda t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
         background.editModeChanged.connect(lambda _on, t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
         library.libraryChanged.connect(self._save_session)
@@ -517,6 +554,7 @@ class ViewerWindow(QMainWindow):
         self.pipeline_stack.addWidget(panel)
         self.library_stack.addWidget(library)
         self.background_stack.addWidget(background)
+        self.denoise_stack.addWidget(denoise)
         if saved:
             was, self._restoring = self._restoring, True
             try:
@@ -572,6 +610,7 @@ class ViewerWindow(QMainWindow):
         self.pipeline_stack.setCurrentWidget(tab.panel)
         self.library_stack.setCurrentWidget(tab.library)
         self.background_stack.setCurrentWidget(tab.background)
+        self.denoise_stack.setCurrentWidget(tab.denoise)
         if tab.image is not None and tab.image.is_file():
             self.open_path(tab.image)
         else:
@@ -631,7 +670,7 @@ class ViewerWindow(QMainWindow):
         if len(self._tabs) <= 1 or not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
-        if tab.panel.running or tab.background.running:
+        if tab.panel.running or tab.background.running or tab.denoise.running:
             QMessageBox.warning(self, "탭을 닫을 수 없음", f"'{tab.name}' 탭에서 작업이 진행 중입니다. 먼저 취소하세요.")
             return
         has_data = any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists) or tab.library.list.count()
@@ -643,7 +682,8 @@ class ViewerWindow(QMainWindow):
         self._tabs.pop(index)
         if was_shown:
             self._shown_tab = None  # the tab bar picks a neighbour; _on_tab_changed then shows it
-        for stack, widget in ((self.pipeline_stack, tab.panel), (self.library_stack, tab.library), (self.background_stack, tab.background)):
+        for stack, widget in ((self.pipeline_stack, tab.panel), (self.library_stack, tab.library),
+                              (self.background_stack, tab.background), (self.denoise_stack, tab.denoise)):
             stack.removeWidget(widget)
             widget.deleteLater()
         self.work_bar.remove_tab(index)
@@ -706,19 +746,24 @@ class ViewerWindow(QMainWindow):
     def _on_job_running(self, _running: bool = False) -> None:
         """One job at a time: while either panel runs, the other one cannot start."""
         panels, backgrounds = [tab.panel for tab in self._tabs], [tab.background for tab in self._tabs]
+        denoisers = [tab.denoise for tab in self._tabs]
         pipeline, background = any(p.running for p in panels), any(b.running for b in backgrounds)
+        denoising = any(d.running for d in denoisers)
+        busy = pipeline or background or denoising
         for action in (*self.step_actions.values(), self.all_action):
-            action.setEnabled(not pipeline and not background)
+            action.setEnabled(not busy)
         self.cancel_action.setEnabled(pipeline)
-        self.bg_run_action.setEnabled(not pipeline and not background)
-        self.bg_grid_action.setEnabled(not pipeline and not background)
-        self.bg_apply_action.setEnabled(not pipeline and not background)
-        self.colour_run_action.setEnabled(not pipeline and not background)
+        for action in (self.bg_run_action, self.bg_grid_action, self.bg_apply_action, self.colour_run_action,
+                       self.denoise_run_action):
+            action.setEnabled(not busy)
         self.bg_cancel_action.setEnabled(background)
-        for panel in panels:  # one job at a time in the whole window: nothing starts while another tab is working
-            panel.set_blocked(background or any(other.running for other in panels if other is not panel))
+        self.denoise_cancel_action.setEnabled(denoising)
+        for panel in panels:  # one job at a time in the whole window: nothing starts while another is working
+            panel.set_blocked(background or denoising or any(other.running for other in panels if other is not panel))
         for panel in backgrounds:
-            panel.set_blocked(pipeline or any(other.running for other in backgrounds if other is not panel))
+            panel.set_blocked(pipeline or denoising or any(other.running for other in backgrounds if other is not panel))
+        for panel in denoisers:
+            panel.set_blocked(pipeline or background or any(other.running for other in denoisers if other is not panel))
         self._save_session()
 
     def _cancel_pipeline(self) -> None:
@@ -934,7 +979,7 @@ class ViewerWindow(QMainWindow):
             self.open_path(paths[0])
 
     def closeEvent(self, event) -> None:
-        if any(tab.panel.running or tab.background.running for tab in self._tabs) and QMessageBox.question(
+        if any(tab.panel.running or tab.background.running or tab.denoise.running for tab in self._tabs) and QMessageBox.question(
             self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
@@ -942,5 +987,6 @@ class ViewerWindow(QMainWindow):
         self._save_session()
         for tab in self._tabs:
             tab.background.shutdown()
+            tab.denoise.shutdown()
             tab.panel.shutdown()
         super().closeEvent(event)

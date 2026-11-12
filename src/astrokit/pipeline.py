@@ -22,6 +22,7 @@ import numpy as np
 from astrokit.background import BackgroundGrid, BackgroundSettings, compute_grid, extract_background, extract_from_grid
 from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
 from astrokit.colour import ColourSettings, balance_colour
+from astrokit.denoise import DenoiseSettings, denoise_image
 from astrokit.io import read_fits, write_fits
 from astrokit.stacking import register_files, stack_aligned, stack_lights
 
@@ -408,6 +409,45 @@ def task_background_grid(
     return StepResult("background_grid", [], source, lines, seconds=time.perf_counter() - began, data=grid)
 
 
+def task_denoise(
+    source: str | Path,
+    settings: DenoiseSettings,
+    output: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Reduce the noise of an image file (AI model or wavelet filter) and save the result."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve():
+        raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
+    report = _reporter(progress, should_cancel)
+    labels = {"denoise": "노이즈 제거", "save": "저장"}
+    began = time.perf_counter()
+    report("denoise", 0, 1, labels["denoise"])
+    image = read_fits(source)
+    try:
+        result = denoise_image(image.data, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
+                               should_cancel=should_cancel)
+    except InterruptedError:
+        raise Cancelled() from None
+    report("save", 0, 1, labels["save"])
+    header = image.header.copy()
+    for key in ("BZERO", "BSCALE", "BLANK"):
+        header.remove(key, ignore_missing=True)
+    method = "GraXpert AI model (CC BY-NC-SA 4.0)" if settings.method == "ai" else "wavelet"
+    header["ASKDN"] = (f"{settings.method} {settings.strength:.2f}", "astrokit noise reduction")
+    header["HISTORY"] = f"astrokit noise reduction: {method}, strength {settings.strength:.2f}"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_fits(output, result.corrected, header)
+    name = "AI 모델 (GraXpert)" if settings.method == "ai" else "웨이블릿"
+    lines = [f"✔ 노이즈 제거: {name}, 적용 강도 {round(settings.strength * 100)}%",
+             "  이웃 픽셀 차이로 잰 잡음 (채널별): "
+             + ", ".join(f"{b:.4g} → {a:.4g}" for b, a in zip(result.noise_before, result.noise_after)),
+             f"  저장: {output}"]
+    return StepResult("denoise", [output], output, lines, seconds=time.perf_counter() - began)
+
+
 def task_colour(
     source: str | Path,
     settings: ColourSettings,
@@ -454,4 +494,5 @@ TASKS = {
     "background": task_background,
     "background_grid": task_background_grid,
     "colour": task_colour,
+    "denoise": task_denoise,
 }
