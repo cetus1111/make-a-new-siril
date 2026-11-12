@@ -336,7 +336,7 @@ def task_background(
     if source.resolve() == output.resolve():
         raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
     report = _reporter(progress, should_cancel)
-    labels = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장"}
+    labels = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장", "infer": "AI 배경 추정"}
     began = time.perf_counter()
     report("sample", 0, 1, labels["sample"])
     image = read_fits(source)
@@ -346,6 +346,8 @@ def task_background(
     for key in ("BZERO", "BSCALE", "BLANK"):
         header.remove(key, ignore_missing=True)
     header["ASKBGE"] = (f"{settings.model} {settings.correction}", "astrokit background extraction")
+    if settings.model == "ai":
+        header["HISTORY"] = "astrokit background extraction with a GraXpert AI model (CC BY-NC-SA 4.0)"
     output.parent.mkdir(parents=True, exist_ok=True)
     write_fits(output, result.corrected, header)
     outputs = [output]
@@ -354,10 +356,11 @@ def task_background(
         model_path = output.with_name(f"{output.stem}_background{output.suffix}")
         write_fits(model_path, result.background, header)
         outputs.append(model_path)
-    kind = "다항식 차수 %d" % settings.order if settings.model == "polynomial" else "RBF"
-    lines = [f"✔ 배경 추출: {kind}, {'빼기' if settings.correction == 'subtract' else '나누기'}",
-             f"  배경으로 쓴 칸 {result.used}/{result.total}, 곡면과의 편차 {', '.join(f'{r:.3g}' for r in result.rms)}",
-             f"  유지한 하늘 밝기 {', '.join(f'{s:.6g}' for s in result.sky_level)}", f"  저장: {output}"]
+    kind = {"polynomial": "다항식 차수 %d" % settings.order, "rbf": "RBF", "ai": "AI 모델 (GraXpert)"}[settings.model]
+    lines = [f"✔ 배경 추출: {kind}, {'빼기' if settings.correction == 'subtract' else '나누기'}"]
+    if settings.model != "ai":
+        lines.append(f"  배경으로 쓴 칸 {result.used}/{result.total}, 곡면과의 편차 {', '.join(f'{r:.3g}' for r in result.rms)}")
+    lines += [f"  유지한 하늘 밝기 {', '.join(f'{s:.6g}' for s in result.sky_level)}", f"  저장: {output}"]
     if model_path:
         lines.append(f"  제거한 배경 곡면: {model_path}")
     if result.used < 0.5 * result.total:

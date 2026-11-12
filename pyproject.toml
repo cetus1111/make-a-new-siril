@@ -25,6 +25,7 @@ astrokit-viewer = "astrokit.gui.app:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
+ai = ["onnxruntime"]  # background extraction with a GraXpert AI model (the model file itself is not included)
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -13,6 +13,9 @@ leftovers). The gradient is estimated and removed in four steps:
 
 Everything works on the CPU and takes a second or two for a 24 MP image because only a subsample of the
 pixels is needed to measure a smooth surface. Colour images (channels first) are handled per channel.
+
+The third model, "ai", replaces steps 1 to 3 by a neural network (a GraXpert background model, see
+`astrokit.ai_background`) that looks at the whole picture and answers with the sky surface; step 4 is the same.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-MODELS = ("polynomial", "rbf")
+MODELS = ("polynomial", "rbf", "ai")
 CORRECTIONS = ("subtract", "divide")
 _WORKING_PIXELS = 2_000_000  # the image is subsampled to about this many pixels for measuring cells
 _MAX_ITERATIONS = 10
@@ -32,12 +35,13 @@ _EVALUATION_STEP = 16  # the surface is computed every this many pixels and enla
 
 @dataclass
 class BackgroundSettings:
-    model: str = "polynomial"  # "polynomial" or "rbf"
+    model: str = "polynomial"  # "polynomial", "rbf" or "ai"
     order: int = 3  # polynomial degree (1 = tilted plane)
     grid: int = 12  # cells along the longer side of the image
     tolerance: float = 2.5  # cells more than this many sigma above the fit are not background
     smoothing: float = 0.01  # rbf only: 0 passes through every cell, larger = stiffer surface (in units of the cell scatter)
     correction: str = "subtract"  # "subtract" or "divide"
+    ai_model: str = ""  # "ai" only: the model file; empty = find GraXpert's
 
     def validate(self) -> None:
         if self.model not in MODELS:
@@ -216,6 +220,8 @@ def extract_background(image: np.ndarray, settings: BackgroundSettings | None = 
         raise ValueError("image must be 2D (H, W) or 3D (channels, H, W)")
     planes = data[None] if data.ndim == 2 else data
     report = progress or (lambda *_: None)
+    if settings.model == "ai":
+        return _extract_with_ai(data, planes, settings, report)
     corrected, backgrounds, samples, skies, rmss = [], [], [], [], []
     channels = len(planes)
     for index, plane in enumerate(planes):
@@ -233,3 +239,18 @@ def extract_background(image: np.ndarray, settings: BackgroundSettings | None = 
         rmss.append(rms)
     shape_back = (lambda arrays: arrays[0] if data.ndim == 2 else np.stack(arrays))
     return BackgroundResult(shape_back(corrected).astype(np.float32), shape_back(backgrounds), samples, skies, rmss)
+
+
+def _extract_with_ai(data: np.ndarray, planes: np.ndarray, settings: BackgroundSettings, report) -> BackgroundResult:
+    """The "ai" model: the network gives the surface of every channel; it is applied like any other surface."""
+    from astrokit.ai_background import ai_surfaces  # onnxruntime is only needed when this model is chosen
+
+    surfaces = ai_surfaces(planes, settings.ai_model or None, progress=report)
+    corrected, skies = [], []
+    for index, (plane, surface) in enumerate(zip(planes, surfaces)):
+        report("apply", index, len(planes))
+        result, sky = _apply(plane, surface, settings.correction)
+        corrected.append(result)
+        skies.append(sky)
+    shape_back = (lambda arrays: arrays[0] if data.ndim == 2 else np.stack(arrays))
+    return BackgroundResult(shape_back(corrected).astype(np.float32), shape_back(list(surfaces)), [], skies, [])

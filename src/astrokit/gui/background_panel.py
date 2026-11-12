@@ -15,10 +15,12 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -28,6 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from astrokit import ai_background
+from astrokit import settings as app_settings
 from astrokit.background import BackgroundSettings
 from astrokit.colour import ColourSettings
 from astrokit.gui.library_panel import LibraryPanel
@@ -35,12 +39,14 @@ from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import TaskJob, prepare_worker
 from astrokit.pipeline import StepResult
 
-MODELS = [("다항식", "polynomial"), ("RBF (국소 변화 추종)", "rbf")]
+MODELS = [("다항식", "polynomial"), ("RBF (국소 변화 추종)", "rbf"), ("AI (GraXpert 모델)", "ai")]
 CORRECTIONS = [("빼기 (빛 공해·달빛)", "subtract"), ("나누기 (비네팅)", "divide")]
 STAGE_LABELS = {"sample": "배경 샘플 측정", "fit": "배경 곡면 계산", "apply": "배경 제거", "save": "저장",
-                "sky": "하늘 밝기 측정", "stars": "별 색 측정"}
+                "sky": "하늘 밝기 측정", "stars": "별 색 측정", "infer": "AI 배경 추정"}
 STAGE_WEIGHTS = {"sample": 35, "fit": 10, "apply": 35, "save": 20}
 COLOUR_WEIGHTS = {"sky": 25, "stars": 25, "apply": 30, "save": 20}
+AI_WEIGHTS = {"infer": 60, "apply": 20, "save": 20}
+AI_MODEL_KEY = "ai_background_model"  # the model file chosen by hand, remembered in settings.json
 
 
 def output_for(source: Path) -> Path:
@@ -117,7 +123,8 @@ class BackgroundPanel(QWidget):
         box = QGroupBox("설정")
         form = QFormLayout(box)
         self.model_box = self._combo(MODELS)
-        self.model_box.setToolTip("다항식: 부드러운 전체 기울기·휘어짐에 강합니다 (기본).\nRBF: 모서리의 국소적인 빛 번짐처럼 다항식으로 안 맞는 배경도 따라갑니다")
+        self.model_box.setToolTip("다항식: 부드러운 전체 기울기·휘어짐에 강합니다 (기본).\nRBF: 모서리의 국소적인 빛 번짐처럼 다항식으로 안 맞는 배경도 따라갑니다\n"
+                                  "AI: GraXpert의 배경 추출 모델이 이미지 전체를 보고 배경을 추정합니다 (격자·차수 설정은 쓰지 않습니다)")
         self.order_spin = QSpinBox()
         self.order_spin.setRange(1, 6)
         self.order_spin.setValue(3)
@@ -135,15 +142,78 @@ class BackgroundPanel(QWidget):
                                        "모서리의 빛 번짐이 남으면 값을 올리고, 대상이 깎이면 내리세요")
         self.correction_box = self._combo(CORRECTIONS)
         self.correction_box.setToolTip("빼기: 빛 공해·달빛 같은 더해진 그라디언트\n나누기: 비네팅 같은 곱해진 밝기 불균일")
-        self.model_box.currentIndexChanged.connect(lambda: self.order_spin.setEnabled(self.model_box.currentData() == "polynomial"))
+        self.ai_model_edit = QLineEdit(str(app_settings.load().get(AI_MODEL_KEY) or ""))
+        self.ai_model_edit.setPlaceholderText("자동 (GraXpert 폴더에서 찾기)")
+        self.ai_model_edit.setToolTip("GraXpert에서 받은 배경 추출 모델(model.onnx)의 위치. 비워 두면 GraXpert의 모델 폴더에서 찾습니다.\n"
+                                      "모델 파일은 프로그램에 들어 있지 않으며 GraXpert 팀의 라이선스(CC BY-NC-SA 4.0: 비영리)를 따릅니다")
+        self.ai_model_edit.editingFinished.connect(self._ai_model_changed)
+        self.ai_browse = QPushButton("…")
+        self.ai_browse.setFixedWidth(32)
+        self.ai_browse.clicked.connect(self._choose_ai_model)
+        self.ai_row = QWidget()
+        ai_layout = QHBoxLayout(self.ai_row)
+        ai_layout.setContentsMargins(0, 0, 0, 0)
+        ai_layout.addWidget(self.ai_model_edit, 1)
+        ai_layout.addWidget(self.ai_browse)
+        self.ai_status = QLabel()
+        self.ai_status.setWordWrap(True)
+        self.model_box.currentIndexChanged.connect(self._sync_model_controls)
         self.save_model_box = QCheckBox("제거한 배경 곡면도 파일로 저장")
         form.addRow("곡면 모델", self.model_box)
+        form.addRow("AI 모델 파일", self.ai_row)
+        form.addRow("", self.ai_status)
         form.addRow("다항식 차수", self.order_spin)
         form.addRow("격자 칸 수", self.grid_spin)
         form.addRow("제외 강도 (σ)", self.tolerance_spin)
         form.addRow("보정 방식", self.correction_box)
         form.addRow("", self.save_model_box)
+        self._form = form
+        self._sync_model_controls()
         return box
+
+    def _sync_model_controls(self) -> None:
+        """Only the settings the chosen surface model uses are active."""
+        model = self.model_box.currentData()
+        ai = model == "ai"
+        self.order_spin.setEnabled(model == "polynomial")
+        self.grid_spin.setEnabled(not ai)
+        self.tolerance_spin.setEnabled(not ai)
+        for widget in (self.ai_row, self.ai_status):
+            widget.setVisible(ai)
+            label = self._form.labelForField(widget)
+            if label is not None:
+                label.setVisible(ai)
+        self._refresh_ai_status()
+
+    def _refresh_ai_status(self) -> None:
+        if not ai_background.runtime_available():
+            self.ai_status.setText("⚠ onnxruntime이 설치되어 있지 않습니다 (pip install onnxruntime)")
+            return
+        found = ai_background.find_model(self.ai_model_edit.text().strip() or None)
+        if found is None:
+            manual = bool(self.ai_model_edit.text().strip())
+            self.ai_status.setText("⚠ 지정한 파일이 없습니다" if manual else "⚠ GraXpert의 배경 모델을 찾지 못했습니다. '…'로 model.onnx를 지정하세요")
+        else:
+            self.ai_status.setText(f"모델: {found.parent.name}\\{found.name}")
+            self.ai_status.setToolTip(str(found))
+
+    def _ai_model_changed(self) -> None:
+        values = app_settings.load()
+        text = self.ai_model_edit.text().strip()
+        if text:
+            values[AI_MODEL_KEY] = text
+        else:
+            values.pop(AI_MODEL_KEY, None)
+        app_settings.save(values)
+        self._refresh_ai_status()
+
+    def _choose_ai_model(self) -> None:
+        folders = [p for p in ai_background.graxpert_model_folders() if p.is_dir()]
+        start = app_settings.start_folder(self.ai_model_edit.text().strip() or (folders[0] if folders else None))
+        name, _ = QFileDialog.getOpenFileName(self, "배경 추출 AI 모델 선택", start, "ONNX 모델 (*.onnx);;모든 파일 (*)")
+        if name:
+            self.ai_model_edit.setText(name)
+            self._ai_model_changed()
 
     def _build_colour_settings(self) -> QGroupBox:
         box = QGroupBox("컬러 보정 (RGB 이미지)")
@@ -169,6 +239,7 @@ class BackgroundPanel(QWidget):
             grid=self.grid_spin.value(),
             tolerance=self.tolerance_spin.value(),
             correction=self.correction_box.currentData(),
+            ai_model=self.ai_model_edit.text().strip(),
         )
 
     # -- the library target -------------------------------------------------------------------------------
@@ -221,11 +292,19 @@ class BackgroundPanel(QWidget):
         source = self._source("배경을 제거")
         if source is None:
             return
+        settings = self.background_settings()
+        if settings.model == "ai":
+            if not ai_background.runtime_available():
+                self._warn("AI 배경 추출에는 onnxruntime이 필요합니다.\n\n명령 프롬프트에서  pip install onnxruntime  으로 설치한 뒤 다시 실행하세요.")
+                return
+            if ai_background.find_model(settings.ai_model or None) is None:
+                self._warn("배경 추출 AI 모델 파일을 찾지 못했습니다.\nGraXpert에서 받은 model.onnx의 위치를 'AI 모델 파일'에 지정하세요.")
+                return
         output = output_for(source)
         save_model = self.save_model_box.isChecked()
         targets = [output] + ([output.with_name(f"{output.stem}_background.fits")] if save_model else [])
-        self._launch("배경 추출", source, targets, "background",
-                     (source, self.background_settings(), output, save_model), STAGE_WEIGHTS)
+        self._launch("배경 추출", source, targets, "background", (source, settings, output, save_model),
+                     AI_WEIGHTS if settings.model == "ai" else STAGE_WEIGHTS)
 
     def run_colour(self) -> None:
         """Colour-balance the selected library image (it must be RGB)."""
