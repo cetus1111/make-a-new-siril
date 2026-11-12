@@ -190,7 +190,7 @@ def test_noise_reduction_sits_between_the_background_and_the_colour_balance(qapp
     menu = window.menuBar().actions()[names.index("노이즈 제거")].menu()
     assert [a.text() for a in menu.actions() if not a.isSeparator()] == ["선택한 이미지 노이즈 제거", "작업 취소"]
     assert window.denoise_run_action.statusTip() and window.denoise_dock.windowTitle() == "노이즈 제거"
-    assert window.denoise_dock.widget() is window.denoise_stack and window.denoise_stack.currentWidget() is window.denoise_panel
+    assert window.denoise_dock.widget().widget() is window.denoise_stack and window.denoise_stack.currentWidget() is window.denoise_panel
     docks = [d.windowTitle() for d in window.tabifiedDockWidgets(window.pipeline_dock)]
     assert "배경 추출" in docks and "노이즈 제거" in docks
 

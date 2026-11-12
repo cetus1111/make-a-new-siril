@@ -10,7 +10,7 @@ import numpy as np
 import pyqtgraph as pg
 from astropy.io import fits
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QScrollArea,
     QSlider,
     QStackedWidget,
     QTableWidget,
@@ -144,13 +145,35 @@ def _format_value(value) -> str:
 
 
 EMPTY_HINT = "파일을 열거나 여기로 끌어다 놓으세요"
+DEFAULT_SIZE = (1280, 860)
+
+
+def _scrolling(widget: QWidget) -> QScrollArea:
+    """`widget` in a scroll area. A tall panel (the background settings are 700 pixels tall) would otherwise set the minimum
+    height of the whole window, so that on a small screen or a window that is not maximized the bottom of the window,
+    with the work tabs and the status bar, ends up below the screen. Scrolled, the panel adapts to the room it gets."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QScrollArea.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    area.setWidget(widget)
+    return area
+
+
+def fitted_size(width: int, height: int) -> tuple[int, int]:
+    """The wanted window size, made smaller if the screen's usable area (the screen minus the taskbar) cannot hold it."""
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return width, height
+    area = screen.availableGeometry()
+    return min(width, int(area.width() * 0.96)), min(height, int(area.height() * 0.94))
 
 
 class ViewerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Astrokit 뷰어")
-        self.resize(1280, 860)
+        self.resize(*fitted_size(*DEFAULT_SIZE))
         self.setAcceptDrops(True)
         self.canvas = ImageCanvas()
         self.canvas.set_placeholder(EMPTY_HINT)  # an empty tab shows this in the middle of the image area
@@ -354,7 +377,7 @@ class ViewerWindow(QMainWindow):
 
         self.background_stack = QStackedWidget()  # ... and its own background-extraction / colour settings
         self.background_dock = QDockWidget("배경 추출", self)
-        self.background_dock.setWidget(self.background_stack)
+        self.background_dock.setWidget(_scrolling(self.background_stack))
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.background_dock)
         self.tabifyDockWidget(self.pipeline_dock, self.background_dock)
         self.pipeline_dock.raise_()
@@ -397,7 +420,7 @@ class ViewerWindow(QMainWindow):
         # noise reduction comes after the background and before the colour balance, like the work itself
         self.denoise_stack = QStackedWidget()  # every work tab has its own noise-reduction settings
         self.denoise_dock = QDockWidget("노이즈 제거", self)
-        self.denoise_dock.setWidget(self.denoise_stack)
+        self.denoise_dock.setWidget(_scrolling(self.denoise_stack))
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.denoise_dock)
         self.tabifyDockWidget(self.background_dock, self.denoise_dock)
         self.pipeline_dock.raise_()

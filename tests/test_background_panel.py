@@ -192,7 +192,7 @@ def test_the_library_and_background_menus_follow_the_calibration_menu(qapp):
     # the library and the background settings are separate panels, each with its own dock and View-menu toggle
     # each dock holds one panel per work tab; the current tab's is on top
     assert window.library_dock.widget() is window.library_stack and window.library_stack.currentWidget() is window.library_panel
-    assert window.background_dock.widget() is window.background_stack
+    assert window.background_dock.widget().widget() is window.background_stack  # inside a scroll area (see test_window_fit)
     assert window.background_stack.currentWidget() is window.background_panel
     assert window.library_dock is not window.background_dock and window.background_panel.library is window.library_panel
     for dock in (window.library_dock, window.background_dock):
