@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from astrokit import settings as app_settings
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.background_panel import BackgroundPanel
@@ -160,6 +161,7 @@ class ViewerWindow(QMainWindow):
         self.canvas.hovered.connect(self._show_hover)
         self.canvas.viewChanged.connect(self._show_zoom)
         self._sync_strength()
+        self._refresh_workspace()
 
     def _build_actions(self) -> None:
         self.open_action = QAction("열기…", self)
@@ -176,6 +178,18 @@ class ViewerWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         file_menu = self.menuBar().addMenu("파일")
         file_menu.addAction(self.open_action)
+        file_menu.addSeparator()
+        self.workspace_action = QAction("작업 폴더 설정…", self)
+        self.workspace_action.setStatusTip("파일 선택 창이 처음 열리는 폴더이자, 결과가 저장되는 기본 위치를 정합니다")
+        self.workspace_action.triggered.connect(self.choose_workspace)
+        self.workspace_open_action = QAction("작업 폴더 열기", self)
+        self.workspace_open_action.setStatusTip("작업 폴더를 파일 탐색기로 엽니다")
+        self.workspace_open_action.triggered.connect(self.open_workspace)
+        self.workspace_clear_action = QAction("작업 폴더 해제", self)
+        self.workspace_clear_action.setStatusTip("작업 폴더 설정을 없앱니다 (파일은 그대로입니다)")
+        self.workspace_clear_action.triggered.connect(self.clear_workspace)
+        for action in (self.workspace_action, self.workspace_open_action, self.workspace_clear_action):
+            file_menu.addAction(action)
         file_menu.addSeparator()
         file_menu.addAction(self.quit_action)
         self.view_menu = self.menuBar().addMenu("보기")
@@ -381,13 +395,47 @@ class ViewerWindow(QMainWindow):
         self._hover.setMinimumWidth(380)  # a fixed width keeps the status bar from reflowing while the mouse moves
         self._zoom = QLabel("")
         self._zoom.setMinimumWidth(50)
+        self._workspace_label = QLabel()
         self.statusBar().addWidget(self._info, 1)
+        self.statusBar().addPermanentWidget(self._workspace_label)
         self.statusBar().addPermanentWidget(self._hover)
         self.statusBar().addPermanentWidget(self._zoom)
 
+    def choose_workspace(self) -> None:
+        """Pick the workspace: the folder where file dialogs open and results are collected."""
+        folder = QFileDialog.getExistingDirectory(self, "작업 폴더 선택", app_settings.start_folder())
+        if folder:
+            self.set_workspace(folder)
+
+    def set_workspace(self, folder) -> None:
+        try:
+            app_settings.set_workspace(folder)
+        except ValueError as error:
+            self._info.setText(str(error))
+            return
+        self._refresh_workspace()
+        self.pipeline_panel._suggest_output_folder()  # an empty or automatic output folder follows the new workspace
+
+    def clear_workspace(self) -> None:
+        app_settings.set_workspace(None)
+        self._refresh_workspace()
+
+    def open_workspace(self) -> None:
+        folder = app_settings.workspace()
+        if folder is None:
+            self._info.setText("작업 폴더가 설정되어 있지 않습니다 (파일 > 작업 폴더 설정…)")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _refresh_workspace(self) -> None:
+        folder = app_settings.workspace()
+        self._workspace_label.setText(f"작업 폴더: {folder}" if folder else "작업 폴더: 설정 안 됨")
+        self._workspace_label.setToolTip("파일 > 작업 폴더 설정…에서 바꿉니다")
+        self.workspace_open_action.setEnabled(folder is not None)
+        self.workspace_clear_action.setEnabled(folder is not None)
+
     def choose_file(self) -> None:
-        start = str(self._path.parent) if self._path else ""
-        name, _ = QFileDialog.getOpenFileName(self, "FITS 열기", start, FITS_FILTER)
+        name, _ = QFileDialog.getOpenFileName(self, "FITS 열기", app_settings.start_folder(self._path), FITS_FILTER)
         if name:
             self.open_path(name)
 

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from astrokit import settings as app_settings
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import PipelineJob, TaskJob, prepare_worker, shutdown_workers
 from astrokit.pipeline import (
@@ -125,6 +126,7 @@ class FileList(QGroupBox):
         super().__init__()
         self.kind = kind
         self._title = LIST_TITLES[kind]
+        self._last_folder = ""  # the folder of the last files chosen here: the next dialog opens in it
         self.list = _DropList()
         self.list.filesDropped.connect(self.add_paths)
         self.add_button = QPushButton("추가…")
@@ -183,12 +185,15 @@ class FileList(QGroupBox):
         self.setTitle(f"{self._title} ({self.list.count()})")
 
     def _choose_files(self) -> None:
-        names, _ = QFileDialog.getOpenFileNames(self, f"{self._title} 프레임 선택", "", FITS_FILTER)
+        names, _ = QFileDialog.getOpenFileNames(self, f"{self._title} 프레임 선택", app_settings.start_folder(self._last_folder), FITS_FILTER)
+        if names:
+            self._last_folder = str(Path(names[0]).parent)
         self.add_paths(names)
 
     def _choose_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, f"{self._title} 프레임이 있는 폴더")
+        folder = QFileDialog.getExistingDirectory(self, f"{self._title} 프레임이 있는 폴더", app_settings.start_folder(self._last_folder))
         if folder:
+            self._last_folder = folder
             self.add_paths([folder])
 
 
@@ -428,22 +433,23 @@ class PipelinePanel(QWidget):
         for kind in ("light", "dark", "flat", "bias"):
             paths = self.lists[kind].paths()
             if paths:
-                self._auto_folder = str(paths[0].parent / "astrokit_output")
+                self._auto_folder = str(app_settings.default_output_folder(paths[0].parent))
                 self.folder_edit.setText(self._auto_folder)
                 return
 
     def _choose_output_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.folder_edit.text())
+        folder = QFileDialog.getExistingDirectory(self, "저장할 폴더", app_settings.start_folder(self.folder_edit.text()))
         if folder:
             self.folder_edit.setText(folder)
 
     def _choose_master(self, kind: str) -> None:
-        name, _ = QFileDialog.getOpenFileName(self, f"{KIND_LABELS[kind]} 파일 선택", self.master_edits[kind].text(), FITS_FILTER)
+        name, _ = QFileDialog.getOpenFileName(self, f"{KIND_LABELS[kind]} 파일 선택",
+                                              app_settings.start_folder(self.master_edits[kind].text() or self.folder_edit.text()), FITS_FILTER)
         if name:
             self.set_master(kind, name)
 
     def _classify_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Light/Dark/Flat/Bias 파일이 있는 폴더")
+        folder = QFileDialog.getExistingDirectory(self, "Light/Dark/Flat/Bias 파일이 있는 폴더", app_settings.start_folder())
         if folder:
             counts = self.classify_paths(expand([folder]))
             self._log("자동 분류: " + ", ".join(f"{KIND_TITLES[k]} {n}" for k, n in counts.items()))

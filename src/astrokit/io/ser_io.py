@@ -58,7 +58,17 @@ def datetime_to_ticks(dt: datetime) -> int:
 
 
 def _decode(raw: bytes) -> str:
-    return raw.split(b"\0", 1)[0].decode("latin-1").strip()
+    """A 40-byte text field: UTF-8 (what `_encode` writes, so Korean names survive), else Latin-1 from older writers."""
+    text = raw.split(b"\0", 1)[0]
+    try:
+        return text.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return text.decode("latin-1").strip()
+
+
+def _encode(text: str) -> bytes:
+    """Text for a 40-byte field as UTF-8, cut at a character boundary (plain ASCII is unchanged)."""
+    return text.encode("utf-8")[:40].decode("utf-8", errors="ignore").encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -244,7 +254,7 @@ def write_ser(
     ticks = None if utc_ticks is None else list(utc_ticks)
 
     def header_bytes(n: int) -> bytes:
-        enc = lambda s: s.encode("latin-1")[:40]  # noqa: E731
+        enc = _encode
         return _HEADER_STRUCT.pack(
             FILE_ID, 0, color_id, int(little_endian), width, height, pixel_depth or 8, n,
             enc(observer), enc(instrument), enc(telescope), ticks[0] if ticks else 0,

@@ -7,8 +7,9 @@ selected here; double-clicking an entry asks the viewer to show it.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
+
+from astrokit import settings as app_settings
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -27,9 +28,8 @@ FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
 
 
 def default_store() -> Path:
-    """Where the library is remembered (ASTROKIT_DATA_DIR overrides the per-user application data folder)."""
-    base = os.environ.get("ASTROKIT_DATA_DIR") or (Path(os.environ.get("APPDATA") or Path.home()) / "Astrokit")
-    return Path(base) / "image_library.json"
+    """Where the library is remembered (see `astrokit.settings.data_dir`)."""
+    return app_settings.data_dir() / "image_library.json"
 
 
 class LibraryPanel(QWidget):
@@ -99,7 +99,7 @@ class LibraryPanel(QWidget):
             widget.setEnabled(not locked)
 
     def _choose_files(self) -> None:
-        start = str(self.selected_path().parent) if self.selected_path() else ""
+        start = app_settings.start_folder(self.selected_path())
         names, _ = QFileDialog.getOpenFileNames(self, "라이브러리에 넣을 이미지", start, FITS_FILTER)
         for name in names:
             self.add_image(name)
