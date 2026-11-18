@@ -38,6 +38,7 @@ from astrokit import settings as app_settings
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.colour_panel import ColourPanel
+from astrokit.gui.sharpen_panel import SharpenPanel
 from astrokit.gui.solar_panel import SolarPanel
 from astrokit.gui.denoise_panel import DenoisePanel
 from astrokit.gui.export_dialog import ExportDialog
@@ -479,12 +480,31 @@ class ViewerWindow(QMainWindow):
         self.denoise_menu.addSeparator()
         self.denoise_menu.addAction(self.denoise_cancel_action)
 
-        # colour balance is the last step: its own dock after the noise reduction, and its own menu
+        # sharpening comes after the noise reduction and before the colour balance
+        self.sharpen_stack = QStackedWidget()  # every work tab has its own sharpening settings
+        self.sharpen_dock = QDockWidget("선명화", self)
+        self.sharpen_dock.setWidget(_scrolling(self.sharpen_stack))
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sharpen_dock)
+        self.tabifyDockWidget(self.denoise_dock, self.sharpen_dock)
+        self.pipeline_dock.raise_()
+        self.view_menu.addAction(self.sharpen_dock.toggleViewAction())
+        self.sharpen_menu = self.menuBar().addMenu("선명화")
+        self.sharpen_run_action = QAction("선택한 이미지 선명화", self)
+        self.sharpen_run_action.setStatusTip("라이브러리에서 고른 이미지의 번짐을 되돌려 *_sharp.fits로 저장하고 라이브러리에 추가합니다 (리처드슨-루시 디컨볼루션)")
+        self.sharpen_run_action.triggered.connect(self._run_sharpen)
+        self.sharpen_cancel_action = QAction("작업 취소", self)
+        self.sharpen_cancel_action.setEnabled(False)
+        self.sharpen_cancel_action.triggered.connect(self._cancel_sharpen)
+        self.sharpen_menu.addAction(self.sharpen_run_action)
+        self.sharpen_menu.addSeparator()
+        self.sharpen_menu.addAction(self.sharpen_cancel_action)
+
+        # colour balance is the last step: its own dock after the sharpening, and its own menu
         self.colour_stack = QStackedWidget()  # every work tab has its own colour-balance settings
         self.colour_dock = QDockWidget("컬러 보정", self)
         self.colour_dock.setWidget(_scrolling(self.colour_stack))
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.colour_dock)
-        self.tabifyDockWidget(self.denoise_dock, self.colour_dock)
+        self.tabifyDockWidget(self.sharpen_dock, self.colour_dock)
         self.pipeline_dock.raise_()
         self.view_menu.addAction(self.colour_dock.toggleViewAction())
         self.colour_menu = self.menuBar().addMenu("컬러 보정")
@@ -527,6 +547,16 @@ class ViewerWindow(QMainWindow):
         for tab in self._tabs:
             if tab.denoise.running:
                 tab.denoise.cancel()
+
+    def _run_sharpen(self) -> None:
+        self.sharpen_dock.show()
+        self.sharpen_dock.raise_()
+        self.sharpen_panel.run()
+
+    def _cancel_sharpen(self) -> None:
+        for tab in self._tabs:
+            if tab.sharpen.running:
+                tab.sharpen.cancel()
 
     def _run_colour(self) -> None:
         self.colour_dock.show()
@@ -608,6 +638,10 @@ class ViewerWindow(QMainWindow):
         return self._tabs[self.work_bar.current()].colour
 
     @property
+    def sharpen_panel(self) -> SharpenPanel:
+        return self._tabs[self.work_bar.current()].sharpen
+
+    @property
     def solar_panel(self) -> SolarPanel:
         return self._tabs[self.work_bar.current()].solar
 
@@ -633,6 +667,7 @@ class ViewerWindow(QMainWindow):
         denoise = DenoisePanel(library)
         colour = ColourPanel(library)
         solar = SolarPanel()
+        sharpen = SharpenPanel(library)
         if saved:
             tab = WorkTab(panel, str(saved.get("name") or blank_name(self.tab_names())),
                           auto_named=bool(saved.get("auto_named", True)), named_from_data=bool(saved.get("named_from_data")))
@@ -642,7 +677,7 @@ class ViewerWindow(QMainWindow):
         else:
             tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
                           auto_named=name is None, named_from_data=name is not None)
-        tab.library, tab.background, tab.denoise, tab.colour, tab.solar = library, background, denoise, colour, solar
+        tab.library, tab.background, tab.denoise, tab.colour, tab.solar, tab.sharpen = library, background, denoise, colour, solar, sharpen
         panel.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         background.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         panel.imageSaved.connect(library.add_image)  # a finished stack goes into this tab's library
@@ -655,6 +690,8 @@ class ViewerWindow(QMainWindow):
         denoise.runningChanged.connect(self._on_job_running)
         colour.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         colour.runningChanged.connect(self._on_job_running)
+        sharpen.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
+        sharpen.runningChanged.connect(self._on_job_running)
         solar.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         solar.imageSaved.connect(library.add_image)  # the stack goes into this tab's library
         solar.runningChanged.connect(self._on_job_running)
@@ -671,6 +708,7 @@ class ViewerWindow(QMainWindow):
         self.denoise_stack.addWidget(denoise)
         self.colour_stack.addWidget(colour)
         self.solar_stack.addWidget(solar)
+        self.sharpen_stack.addWidget(sharpen)
         if saved:
             was, self._restoring = self._restoring, True
             try:
@@ -794,6 +832,7 @@ class ViewerWindow(QMainWindow):
         self.denoise_stack.setCurrentWidget(tab.denoise)
         self.colour_stack.setCurrentWidget(tab.colour)
         self.solar_stack.setCurrentWidget(tab.solar)
+        self.sharpen_stack.setCurrentWidget(tab.sharpen)
         if tab.image is not None and tab.image.is_file():
             self.open_path(tab.image)
         else:
@@ -853,7 +892,7 @@ class ViewerWindow(QMainWindow):
         if len(self._tabs) <= 1 or not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
-        if tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running or tab.solar.running:
+        if tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running or tab.solar.running or tab.sharpen.running:
             QMessageBox.warning(self, "탭을 닫을 수 없음", f"'{tab.name}' 탭에서 작업이 진행 중입니다. 먼저 취소하세요.")
             return
         has_data = (any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists) or tab.library.list.count()
@@ -868,7 +907,8 @@ class ViewerWindow(QMainWindow):
             self._shown_tab = None  # the tab bar picks a neighbour; _on_tab_changed then shows it
         for stack, widget in ((self.pipeline_stack, tab.panel), (self.library_stack, tab.library),
                               (self.background_stack, tab.background), (self.denoise_stack, tab.denoise),
-                              (self.colour_stack, tab.colour), (self.solar_stack, tab.solar)):
+                              (self.colour_stack, tab.colour), (self.solar_stack, tab.solar),
+                              (self.sharpen_stack, tab.sharpen)):
             stack.removeWidget(widget)
             widget.deleteLater()
         self.work_bar.remove_tab(index)
@@ -935,19 +975,21 @@ class ViewerWindow(QMainWindow):
         denoisers = [tab.denoise for tab in self._tabs]
         colours = [tab.colour for tab in self._tabs]
         solars = [tab.solar for tab in self._tabs]
-        every = [*panels, *backgrounds, *denoisers, *colours, *solars]
+        sharpeners = [tab.sharpen for tab in self._tabs]
+        every = [*panels, *backgrounds, *denoisers, *colours, *solars, *sharpeners]
         pipeline, background = any(p.running for p in panels), any(b.running for b in backgrounds)
         denoising, colouring = any(d.running for d in denoisers), any(c.running for c in colours)
-        stacking = any(x.running for x in solars)
-        busy = pipeline or background or denoising or colouring or stacking
+        stacking, sharpening = any(x.running for x in solars), any(x.running for x in sharpeners)
+        busy = pipeline or background or denoising or colouring or stacking or sharpening
         for action in (*self.step_actions.values(), self.all_action, self.bg_run_action, self.bg_grid_action,
-                       self.bg_apply_action, self.denoise_run_action, self.colour_run_action, self.solar_run_action):
+                       self.bg_apply_action, self.denoise_run_action, self.colour_run_action, self.solar_run_action, self.sharpen_run_action):
             action.setEnabled(not busy)
         self.cancel_action.setEnabled(pipeline)
         self.bg_cancel_action.setEnabled(background)
         self.denoise_cancel_action.setEnabled(denoising)
         self.colour_cancel_action.setEnabled(colouring)
         self.solar_cancel_action.setEnabled(stacking)
+        self.sharpen_cancel_action.setEnabled(sharpening)
         for panel in every:
             panel.set_blocked(any(other.running for other in every if other is not panel))
         self._save_session()
@@ -1244,7 +1286,7 @@ class ViewerWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if any(tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running or tab.solar.running
-               for tab in self._tabs) and QMessageBox.question(
+               or tab.sharpen.running for tab in self._tabs) and QMessageBox.question(
             self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
@@ -1255,5 +1297,6 @@ class ViewerWindow(QMainWindow):
             tab.denoise.shutdown()
             tab.colour.shutdown()
             tab.solar.shutdown()
+            tab.sharpen.shutdown()
             tab.panel.shutdown()
         super().closeEvent(event)

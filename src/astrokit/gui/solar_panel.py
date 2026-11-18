@@ -14,6 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -38,8 +39,10 @@ from astrokit.jobs import TaskJob, prepare_worker
 from astrokit.pipeline import StepResult
 from astrokit.solar import SolarSettings
 
-STAGE_LABELS = {"align": "프레임 정렬", "stack": "합성", "save": "저장"}
+STAGE_LABELS = {"align": "프레임 정렬", "local": "구역별 흔들림 측정·보정", "stack": "합성", "save": "저장"}
 STAGE_WEIGHTS = {"align": 50, "stack": 45, "save": 5}
+LOCAL_WEIGHTS = {"align": 30, "local": 65, "save": 5}  # with multi-point alignment the final stack is part of the "local" stage
+AP_SIZES = [("작게 (32픽셀)", 32), ("보통 (64픽셀)", 64), ("크게 (96픽셀)", 96), ("아주 크게 (128픽셀)", 128)]
 MODES = [("자동 판별", "auto"), ("전체 원반 (원반 중심 맞춤)", "disc"), ("부분 원반·확대 (표면 무늬 맞춤)", "surface")]
 CANVASES = [("프레임과 같은 크기", "frame"), ("모든 프레임이 겹치는 부분만", "common"), ("움직인 범위 전체", "all")]
 INTERPOLATIONS = [("란초스 (고품질)", "lanczos"), ("3차", "cubic"), ("선형", "linear")]
@@ -57,6 +60,7 @@ class SolarPanel(QWidget):
         self._blocked = False
         self._auto_folder = ""
         self._stage = ""
+        self._weights = dict(STAGE_WEIGHTS)
         self._started = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(150)
@@ -74,6 +78,7 @@ class SolarPanel(QWidget):
         layout.addWidget(hint)
         layout.addWidget(self.files)
         layout.addWidget(self._build_settings())
+        layout.addWidget(self._build_turbulence())
         layout.addWidget(self._build_output())
         layout.addWidget(self.count_label)
 
@@ -155,6 +160,43 @@ class SolarPanel(QWidget):
         form.addRow("컬러 (Bayer)", self.bayer_box)
         return box
 
+    def _build_turbulence(self) -> QGroupBox:
+        box = QGroupBox("대기 흔들림 보정")
+        form = QFormLayout(box)
+        self.local_box = QCheckBox("다중 지점 정렬 (구역마다 따로 맞춤)")
+        self.local_box.setChecked(True)
+        self.local_box.setToolTip("대기 때문에 화면의 부분마다 다르게 일그러지는 것을, 프레임을 작은 구역으로 나눠 구역마다 이동량을 재서 보정합니다.\n"
+                                  "시간이 몇 배 더 걸리고, 흑점·림·필라멘트처럼 무늬가 있는 곳에서 효과가 큽니다.")
+        self.ap_box = self._combo(AP_SIZES, 64)
+        self.ap_box.setToolTip("구역 한 변의 크기. 무늬가 크고 흐릿하면 크게, 작은 무늬가 많으면 작게 하세요.")
+        self.search_spin = QSpinBox()
+        self.search_spin.setRange(2, 40)
+        self.search_spin.setValue(12)
+        self.search_spin.setSuffix(" 픽셀")
+        self.search_spin.setToolTip("전체 정렬 뒤에 구역이 더 움직일 수 있는 최대 거리")
+        self.keep_spin = QSpinBox()
+        self.keep_spin.setRange(1, 100)
+        self.keep_spin.setValue(50)
+        self.keep_spin.setSuffix(" %")
+        self.keep_spin.setToolTip("구역마다 가장 선명한 프레임만 쓰는 비율 (100%면 전부 사용).\n"
+                                  "프레임 수가 충분하면 낮출수록 선명해지지만 잡음이 늘어납니다.")
+        self.rounds_spin = QSpinBox()
+        self.rounds_spin.setRange(1, 3)
+        self.rounds_spin.setSuffix(" 회")
+        self.rounds_spin.setToolTip("합성 결과를 새 기준으로 삼아 다시 맞추는 횟수 (늘리면 기준이 선명해져 더 정확하지만 느려집니다)")
+        form.addRow(self.local_box)
+        form.addRow("구역 크기", self.ap_box)
+        form.addRow("움직임 범위", self.search_spin)
+        form.addRow("선명한 프레임", self.keep_spin)
+        form.addRow("반복", self.rounds_spin)
+        self.local_box.toggled.connect(self._sync_local)
+        self._sync_local()
+        return box
+
+    def _sync_local(self) -> None:
+        for widget in (self.ap_box, self.search_spin, self.keep_spin, self.rounds_spin):
+            widget.setEnabled(self.local_box.isChecked())
+
     def _build_output(self) -> QGroupBox:
         box = QGroupBox("출력")
         layout = QVBoxLayout(box)
@@ -175,7 +217,8 @@ class SolarPanel(QWidget):
         return SolarSettings(
             mode=self.mode_box.currentData(), canvas=self.canvas_box.currentData(), interpolation=self.interp_box.currentData(),
             first=self.first_spin.value() - 1, last=self.last_spin.value() or None, every=self.every_spin.value(),
-            bayer=self.bayer_box.currentData())
+            bayer=self.bayer_box.currentData(), local=self.local_box.isChecked(), ap_size=self.ap_box.currentData(),
+            search=self.search_spin.value(), keep=self.keep_spin.value(), iterations=self.rounds_spin.value())
 
     def output_path(self) -> Path:
         name = self.name_edit.text().strip() or DEFAULT_NAME
@@ -276,11 +319,13 @@ class SolarPanel(QWidget):
             return
         settings = self.settings()
         self._stage = ""
+        self._weights = dict(LOCAL_WEIGHTS if settings.local else STAGE_WEIGHTS)
         self._started = time.monotonic()
         self.log.clear()
         sources = self.files.paths()
         videos = sum(is_ser(p) for p in sources)
-        self._log(f"시작: 프레임 {len(frames):,}장 (SER {videos}개, FITS {len(sources) - videos}개), 정렬 방식 {self.mode_box.currentText()}")
+        self._log(f"시작: 프레임 {len(frames):,}장 (SER {videos}개, FITS {len(sources) - videos}개), 정렬 방식 {self.mode_box.currentText()}"
+                  + (f", 다중 지점 정렬(구역 {settings.ap_size}픽셀, 선명한 {settings.keep}%)" if settings.local else ""))
         self._job = self._make_job(sources, settings, output)
         self._job.start()
         self.progress.setValue(0)
@@ -339,11 +384,11 @@ class SolarPanel(QWidget):
         if stage != self._stage:
             self._stage = stage
             self._log(f"▶ {message or STAGE_LABELS.get(stage, stage)}")
-        order = list(STAGE_WEIGHTS)
-        total_weight = sum(STAGE_WEIGHTS.values())
-        before = sum(STAGE_WEIGHTS[s] for s in order[: order.index(stage)]) if stage in order else 0
+        order = list(self._weights)
+        total_weight = sum(self._weights.values())
+        before = sum(self._weights[s] for s in order[: order.index(stage)]) if stage in order else 0
         fraction = min(1.0, done / total) if total else 0.0
-        self.progress.setValue(round(1000 * (before + STAGE_WEIGHTS.get(stage, 0) * fraction) / total_weight))
+        self.progress.setValue(round(1000 * (before + self._weights.get(stage, 0) * fraction) / total_weight))
         self.status.setText(f"{STAGE_LABELS.get(stage, stage)}  {done:,}/{total:,}   경과 {time.monotonic() - self._started:.0f}초")
 
     def _on_done(self, result: StepResult) -> None:

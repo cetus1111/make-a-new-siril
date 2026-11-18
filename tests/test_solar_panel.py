@@ -62,7 +62,16 @@ def test_the_choice_of_frames_changes_the_count_and_the_settings(qapp, tmp_path)
     panel.mode_box.setCurrentIndex(panel.mode_box.findData("surface"))
     panel.canvas_box.setCurrentIndex(panel.canvas_box.findData("all"))
     settings = panel.settings()
-    assert settings == SolarSettings(mode="surface", canvas="all", interpolation="lanczos", first=2, last=10, every=2, bayer="auto")
+    assert settings == SolarSettings(mode="surface", canvas="all", interpolation="lanczos", first=2, last=10, every=2, bayer="auto",
+                                     local=True, ap_size=64, search=12, keep=50, iterations=1)
+    panel.local_box.setChecked(False)
+    assert not panel.settings().local and not panel.ap_box.isEnabled() and not panel.keep_spin.isEnabled()
+    panel.local_box.setChecked(True)
+    panel.ap_box.setCurrentIndex(panel.ap_box.findData(96))
+    panel.keep_spin.setValue(30)
+    panel.rounds_spin.setValue(2)
+    panel.search_spin.setValue(20)
+    assert panel.settings().ap_size == 96 and panel.settings().keep == 30 and panel.settings().iterations == 2 and panel.settings().search == 20
     panel.last_spin.setValue(0)
     assert panel.settings().last is None  # "끝까지"
 
@@ -82,6 +91,7 @@ def test_a_run_sends_the_files_and_the_settings_and_follows_the_progress(qapp, t
     panel.files.add_paths([path])
     panel.folder_edit.setText(str(tmp_path / "out"))
     panel.name_edit.setText("태양")
+    panel.local_box.setChecked(False)
     shown, saved, states = [], [], []
     panel.resultReady.connect(shown.append)
     panel.imageSaved.connect(saved.append)
@@ -102,6 +112,19 @@ def test_a_run_sends_the_files_and_the_settings_and_follows_the_progress(qapp, t
     panel._poll()
     assert not panel.running and states == [True, False] and shown == saved == [str(output)]
     assert "✔ 태양 합성: 12/12장" in panel.log.toPlainText() and panel.files.isEnabled()
+
+
+def test_the_progress_bar_counts_the_local_stage_when_multi_point_alignment_is_on(qapp, tmp_path, monkeypatch, fake_tasks):
+    silence(monkeypatch)
+    panel = SolarPanel()
+    panel.files.add_paths([video(tmp_path / "sun")])
+    panel.folder_edit.setText(str(tmp_path / "out"))
+    panel.run()
+    assert fake_tasks.instances[0].args[1].local and "다중 지점 정렬" in panel.log.toPlainText()
+    job = fake_tasks.instances[0]
+    job.script = [("progress", "align", 1000, 1000, "프레임 정렬"), ("progress", "local", 500, 1000, "구역별 흔들림 측정·보정")]
+    panel._poll()
+    assert panel.progress.value() == round(1000 * (30 + 32.5) / 100)
 
 
 def test_cancel_errors_and_the_checks_before_a_start(qapp, tmp_path, monkeypatch, fake_tasks):

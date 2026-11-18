@@ -9,6 +9,7 @@ Every task takes `progress(stage, done, total, message)` and `should_cancel()`; 
   write their results to disk, so any step can be repeated or started from existing files.
 - `task_background`: sky-gradient removal on a finished image (see `astrokit.background`).
 - `task_solar`: align and stack the frames of a solar video (see `astrokit.solar`).
+- `task_sharpen`: Richardson-Lucy deconvolution of a finished image (see `astrokit.sharpen`).
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from astrokit.calibration import calibrate_files, combine_frames, make_master_fl
 from astrokit.colour import ColourSettings, balance_colour
 from astrokit.denoise import DenoiseSettings, denoise_image
 from astrokit.io import count_frames, read_fits, write_fits
+from astrokit.sharpen import SharpenSettings, sharpen_image
 from astrokit.solar import SolarSettings, stack_solar
 from astrokit.stacking import register_files, stack_aligned, stack_lights
 
@@ -497,7 +499,7 @@ def task_solar(
 ) -> StepResult:
     """Align the frames of a solar video (or FITS frames) by the Sun and average them into one image."""
     report = _reporter(progress, should_cancel)
-    labels = {"align": "프레임 정렬", "stack": "합성"}
+    labels = {"align": "프레임 정렬", "local": "구역별 흔들림 측정·보정", "stack": "합성"}
     began = time.perf_counter()
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -515,6 +517,14 @@ def task_solar(
                      f"(표준편차 {spread[0]:.2f}, {spread[1]:.2f})")
     if result.discs:
         lines.append(f"  원반 반지름 {np.mean([d.radius for d in result.discs]):.1f}픽셀, 가장자리 점의 편차 {np.mean([d.spread for d in result.discs]):.2f}픽셀")
+    if result.local:
+        info = result.local
+        lines.append(f"  다중 지점 정렬: 구역 {info['squares']:,}개(한 변 {info['size']}픽셀) 중 {100 * info['trusted']:.0f}%에서 이동량을 믿을 수 있었고, "
+                     f"평균 {info['mean_shift']:.1f}픽셀·최대 {info['max_shift']:.1f}픽셀 보정했습니다")
+        if info["keep"] < 100:
+            lines.append(f"  구역마다 가장 선명한 프레임 {info['keep']}%만 사용했습니다")
+        if info["trusted"] < 0.25:
+            lines.append("  ⚠ 믿을 수 있는 구역이 적습니다. 화면에 무늬(흑점·림·필라멘트)가 적거나 대비가 낮아서 보정 효과가 작을 수 있습니다")
     if result.mode == "surface" and result.keyframes > 1:
         lines.append(f"  화면이 많이 움직여 기준 프레임을 {result.keyframes}번 바꿔 가며 맞췄습니다")
     lines.append(f"  저장: {output}")
@@ -522,6 +532,39 @@ def task_solar(
     if len(result.failed) > 30:
         lines.append(f"  … 외 {len(result.failed) - 30}장 제외")
     return StepResult("solar", [output], output, lines, [(p.name, r) for p, r in result.failed], time.perf_counter() - began)
+
+
+def task_sharpen(
+    source: str | Path,
+    settings: SharpenSettings,
+    output: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Sharpen an image file by Richardson-Lucy deconvolution and save the result."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve():
+        raise ValueError("입력과 같은 파일에는 저장할 수 없습니다")
+    report = _reporter(progress, should_cancel)
+    began = time.perf_counter()
+    report("sharpen", 0, 1, "선명화")
+    image = read_fits(source)
+    planes = 1 if image.data.ndim == 2 else image.data.shape[0]
+    result = sharpen_image(image.data, settings,
+                           progress=lambda plane, done, total: report("sharpen", plane * total + done, planes * total, "선명화"))
+    report("save", 0, 1, "저장")
+    header = image.header.copy()
+    for key in ("BZERO", "BSCALE", "BLANK"):
+        header.remove(key, ignore_missing=True)
+    header["ASKSHARP"] = (f"RL sigma={settings.sigma:g} it={settings.iterations}", "astrokit sharpening")
+    header["HISTORY"] = (f"astrokit sharpening: Richardson-Lucy, PSF sigma {settings.sigma:g}px, {settings.iterations} iterations, "
+                         f"damping {settings.damping:g}, strength {settings.strength:g}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_fits(output, result.corrected, header)
+    lines = [f"✔ 선명화: 리처드슨-루시 디컨볼루션, 번짐 폭(σ) {settings.sigma:g}픽셀, {settings.iterations}회, 적용 강도 {round(settings.strength * 100)}%",
+             "  잡음 수준 (채널별): " + ", ".join(f"{n:.4g}" for n in result.noise), f"  저장: {output}"]
+    return StepResult("sharpen", [output], output, lines, seconds=time.perf_counter() - began)
 
 
 TASKS = {
@@ -535,4 +578,5 @@ TASKS = {
     "colour": task_colour,
     "denoise": task_denoise,
     "solar": task_solar,
+    "sharpen": task_sharpen,
 }

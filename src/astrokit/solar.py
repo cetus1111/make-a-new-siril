@@ -14,6 +14,10 @@ align, because a picture of the whole Sun and a close-up of a part of it have no
 `mode="auto"` looks at a few frames and picks the first when the whole disc is in the picture. Frames are moved by
 translation only (a few minutes of video hardly rotate) and averaged where they overlap; the result can keep the size of
 one frame, cover only the area all frames share, or the whole area they swept.
+
+Atmospheric turbulence bends different parts of a frame differently, which a single shift cannot undo. With `local=True`
+every frame is then also aligned at many small squares (see `astrokit.solar_local`) and, if wished, only the sharpest
+frames count at each square.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from astropy.io import fits
 
 from astrokit.io import expand_frames
 from astrokit.registration import _FOOTPRINT, _INTERPOLATION, INTERPOLATIONS, _resample
+from astrokit.solar_local import LocalAligner, select_best
 from astrokit.stacking import _open_frames, _output_header, _read_planes
 
 MODES = ("auto", "disc", "surface")
@@ -64,6 +69,11 @@ class SolarSettings:
     every: int = 1  # ... every `every`th one
     bayer: str = "auto"  # colour-camera mosaics are debayered ("off" keeps them as they are)
     workers: int | None = None
+    local: bool = False  # multi-point alignment against atmospheric turbulence
+    ap_size: int = 64  # side of an alignment square in pixels
+    search: int = 12  # how far (pixels) a square may move from where the whole-frame alignment put it
+    keep: int = 100  # percent of the frames that count at every square (the sharpest ones); 100: all
+    iterations: int = 1  # how often the stack is used as the new reference for the squares
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,7 @@ class SolarResult:
     coverage: np.ndarray  # frames averaged at every pixel
     discs: list[Disc] = field(default_factory=list)  # of the used frames in disc mode
     keyframes: int = 0  # surface mode: how many keyframes the alignment passed through
+    local: dict | None = None  # multi-point alignment: what was measured (squares, share trusted, size of the shifts)
 
 
 # -- finding the disc ------------------------------------------------------------------------------------------------
@@ -349,6 +360,8 @@ def _check(settings: SolarSettings) -> None:
         raise ValueError(f"canvas must be one of {CANVASES}")
     if settings.interpolation not in INTERPOLATIONS:
         raise ValueError(f"interpolation must be one of {INTERPOLATIONS}")
+    if not 16 <= settings.ap_size <= 512 or not 1 <= settings.search <= 64 or not 1 <= settings.keep <= 100 or not 1 <= settings.iterations <= 4:
+        raise ValueError("ap_size must be 16..512, search 1..64, keep 1..100 and iterations 1..4")
 
 
 def _canvas(offsets: Sequence[tuple[float, float]], shape: tuple[int, int], kind: str, margin: int = 0) -> tuple[int, int, int, int]:
@@ -429,33 +442,89 @@ def stack_solar(
         raise SolarError("정렬에 성공한 프레임이 2장 미만입니다" + (f" ({failed[0][1]})" if failed else ""))
 
     used = sorted(offsets)
-    ox, oy, width, height = _canvas([offsets[i] for i in used], (h, w), settings.canvas, _FOOTPRINT[settings.interpolation])
+    margin = _FOOTPRINT[settings.interpolation] + (settings.search if settings.local else 0)
+    ox, oy, width, height = _canvas([offsets[i] for i in used], (h, w), settings.canvas, margin)
+    layout = _Layout(frames, offsets, ox, oy, width, height, settings, nothing, workers, margin)
+    local = None
+    if settings.local:
+        data, counts, added, dropped, local = _local_stack(layout, used, luma, report)
+    else:
+        data, counts, added, dropped = _stack_pass(layout, used, lambda done, total: report("stack", done, total))
+    failed += [(frames.paths[i], "결과 영역과 겹치지 않음") for i in dropped]
     channels = frames.channels
+    header = _output_header(frames.readers[used[0]].header, frames)
+    header["NCOMBINE"] = (added, "number of frames combined")
+    header["STACKCNT"] = (added, "number of frames in the stack")
+    last = frames.readers[used[-1]].header.get("DATE-OBS")
+    if last:
+        header["DATE-END"] = (last, "UTC time of the last frame")
+    header["HISTORY"] = (f"astrokit solar stack mode={mode} frames={added}/{count} canvas={settings.canvas} "
+                         f"interpolation={settings.interpolation}")
+    if local:
+        header["HISTORY"] = (f"astrokit multi-point alignment: squares of {settings.ap_size}px, sharpest {settings.keep}% per square, "
+                             f"{settings.iterations} round(s)")
+    used_paths = [frames.paths[i] for i in used]
+    return SolarResult(data if channels > 1 else data[0], header, mode, used_paths, failed, [offsets[i] for i in used],
+                       counts.astype(np.uint16) if counts.max() < 65536 else counts, [discs[i] for i in used if i in discs], keyframes, local)
+
+
+@dataclass
+class _Layout:
+    """Everything a stacking pass needs: the frames, where each lands on the canvas, and how."""
+
+    frames: object
+    offsets: dict
+    ox: int
+    oy: int
+    width: int
+    height: int
+    settings: SolarSettings
+    nothing: Callable
+    workers: int
+    margin: int  # frame border that cannot be used (interpolation, and the search range of the local squares)
+
+
+def _stack_pass(layout: _Layout, used: Sequence[int], tick: Callable[[int, int], None], fields=None):
+    """Average the frames on the canvas. `fields.get(i)` gives (dx, dy, weight) maps for the local alignment (or None).
+
+    Returns (data (C, H, W) with NaN where no frame had data, frames per pixel, frames added, indices of frames that missed the canvas).
+    """
+    frames, settings = layout.frames, layout.settings
+    h, w = frames.shape
+    width, height, channels = layout.width, layout.height, frames.channels
     big = channels * width * height > 60_000_000
     total = np.zeros((channels, height, width), np.float32 if big else np.float64)
     counts = np.zeros((height, width), np.uint32)
-    margin = _FOOTPRINT[settings.interpolation]
+    weights = np.zeros((height, width), np.float32) if fields is not None else None
     flags = _INTERPOLATION[settings.interpolation]
+    margin = layout.margin
 
     def warped(i: int):
-        planes = _read_planes(frames, i, nothing, 0, h)
-        tx, ty = offsets[i][0] - ox, offsets[i][1] - oy
+        planes = _read_planes(frames, i, layout.nothing, 0, h)
+        tx, ty = layout.offsets[i][0] - layout.ox, layout.offsets[i][1] - layout.oy
         x0, x1 = max(0, math.ceil(tx + margin)), min(width, math.floor(tx + w - 1 - margin) + 1)
         y0, y1 = max(0, math.ceil(ty + margin)), min(height, math.floor(ty + h - 1 - margin) + 1)
         if x1 <= x0 or y1 <= y0:
             return None
-        matrix = np.array([[1.0, 0.0, tx], [0.0, 1.0, ty], [0.0, 0.0, 1.0]])
-        out = np.stack([_resample(np.ascontiguousarray(p, dtype=np.float32), matrix, (width, height), flags)[y0:y1, x0:x1]
+        if fields is None:
+            matrix = np.array([[1.0, 0.0, tx], [0.0, 1.0, ty], [0.0, 0.0, 1.0]])
+            out = np.stack([_resample(np.ascontiguousarray(p, dtype=np.float32), matrix, (width, height), flags)[y0:y1, x0:x1]
+                            for p in planes])
+            return out, (x0, x1, y0, y1), None
+        dx, dy, weight = fields.get(i)
+        map_x = (np.arange(x0, x1, dtype=np.float32)[None, :] - np.float32(tx) - dx[y0:y1, x0:x1]).astype(np.float32)
+        map_y = (np.arange(y0, y1, dtype=np.float32)[:, None] - np.float32(ty) - dy[y0:y1, x0:x1]).astype(np.float32)
+        out = np.stack([cv2.remap(np.ascontiguousarray(p, dtype=np.float32), map_x, map_y, flags, borderMode=cv2.BORDER_REFLECT)
                         for p in planes])
-        return out, (x0, x1, y0, y1)
+        return out, (x0, x1, y0, y1), weight[y0:y1, x0:x1]
 
-    done = added = 0
-    report("stack", 0, len(used))
-    with ThreadPoolExecutor(workers) as pool:
+    added, dropped, done = 0, [], 0
+    tick(0, len(used))
+    with ThreadPoolExecutor(layout.workers) as pool:
         pending: list = []
         order = iter(used)
         try:
-            for _ in range(workers * 2):
+            for _ in range(layout.workers * 2):
                 i = next(order, None)
                 if i is None:
                     break
@@ -467,33 +536,111 @@ def stack_solar(
                 if nxt is not None:
                     pending.append((nxt, pool.submit(warped, nxt)))
                 if result is None:
-                    failed.append((frames.paths[i], "결과 영역과 겹치지 않음"))
+                    dropped.append(i)
                 else:
-                    out, (x0, x1, y0, y1) = result
-                    total[:, y0:y1, x0:x1] += out
+                    out, (x0, x1, y0, y1), weight = result
+                    if weight is None:
+                        total[:, y0:y1, x0:x1] += out
+                    else:
+                        total[:, y0:y1, x0:x1] += out * weight[None]
+                        weights[y0:y1, x0:x1] += weight
                     counts[y0:y1, x0:x1] += 1
                     added += 1
                 done += 1
-                report("stack", done, len(used))
+                tick(done, len(used))
         except BaseException:
             for _, future in pending:
                 future.cancel()
             raise
-
     with np.errstate(invalid="ignore", divide="ignore"):
-        data = (total / counts[None]).astype(np.float32)
+        data = (total / (weights if weights is not None else counts)[None]).astype(np.float32)
     data[:, counts == 0] = np.nan
-    header = _output_header(frames.readers[used[0]].header, frames)
-    header["NCOMBINE"] = (added, "number of frames combined")
-    header["STACKCNT"] = (added, "number of frames in the stack")
-    last = frames.readers[used[-1]].header.get("DATE-OBS")
-    if last:
-        header["DATE-END"] = (last, "UTC time of the last frame")
-    header["HISTORY"] = (f"astrokit solar stack mode={mode} frames={added}/{count} canvas={settings.canvas} "
-                         f"interpolation={settings.interpolation}")
-    used_paths = [frames.paths[i] for i in used]
-    return SolarResult(data if channels > 1 else data[0], header, mode, used_paths, failed, [offsets[i] for i in used],
-                       counts.astype(np.uint16) if counts.max() < 65536 else counts, [discs[i] for i in used if i in discs], keyframes)
+    return data, counts, added, dropped
+
+
+class _Fields:
+    """The local alignment of every frame as smooth maps over the canvas (made when a frame is warped)."""
+
+    def __init__(self, aligner: LocalAligner, rows: dict, shifts: np.ndarray, reliable: np.ndarray, weights: np.ndarray):
+        self.aligner, self.rows = aligner, rows
+        self.shifts, self.reliable, self.weights = shifts, reliable, weights
+
+    def get(self, i: int):
+        row = self.rows[i]
+        field = self.aligner.dense(self.shifts[row], self.reliable[row])
+        weight = self.aligner.dense(self.weights[row])
+        return np.ascontiguousarray(field[..., 0]), np.ascontiguousarray(field[..., 1]), np.ascontiguousarray(weight)
+
+
+_FLOOR = 0.02  # frames that are not among the sharpest still count a little, so that no pixel is left without data
+
+
+def _local_stack(layout: _Layout, used: list[int], luma: Callable[[int], np.ndarray], report):
+    """Multi-point alignment: measure every frame's squares against the stack, then stack with the local shifts applied."""
+    settings, frames = layout.settings, layout.frames
+    h, w = frames.shape
+    count = len(used)
+    reference_frames = used[:: max(1, count // 120)]
+    rounds = settings.iterations
+    total_work = len(reference_frames) + rounds * 2 * count
+    progress_done = 0
+
+    def tick_for(offset: int):
+        return lambda done, total: report("local", offset + done, total_work)
+
+    correlator = _Correlator(frames.shape)
+    noise_band = noise_level(luma(used[count // 2])) * correlator.noise_gain()
+    aligner = LocalAligner(correlator, (layout.height, layout.width), settings.ap_size, settings.search, noise_band)
+
+    plain = _stack_pass(layout, reference_frames, tick_for(progress_done))
+    progress_done += len(reference_frames)
+    data, counts, added, dropped = plain
+    stats = None
+    for _ in range(rounds):
+        reference = data[frames.detect_plane]
+        reference = np.nan_to_num(reference, nan=float(np.nanmedian(reference)) if np.isfinite(reference).any() else 0.0)
+        aligner.set_reference(reference)
+        measured = _measure_all(layout, used, luma, aligner, tick_for(progress_done))
+        progress_done += count
+        shifts = np.stack([m.shifts.reshape(aligner.ny, aligner.nx, 2) for m in measured])
+        reliable = np.stack([aligner.reliable(m) for m in measured])
+        quality = np.stack([m.quality for m in measured])
+        chosen = select_best(quality, reliable.reshape(count, -1), settings.keep).reshape(count, aligner.ny, aligner.nx)
+        weights = np.where(chosen, 1.0, _FLOOR).astype(np.float32)
+        fields = _Fields(aligner, {i: k for k, i in enumerate(used)}, shifts, reliable, weights)
+        data, counts, added, dropped = _stack_pass(layout, used, tick_for(progress_done), fields)
+        progress_done += count
+        moved = np.hypot(shifts[..., 0], shifts[..., 1])[reliable]
+        stats = {"squares": aligner.count, "size": aligner.step * 2, "trusted": float(reliable.mean()),
+                 "mean_shift": float(moved.mean()) if moved.size else 0.0, "max_shift": float(moved.max()) if moved.size else 0.0,
+                 "rounds": rounds, "keep": settings.keep}
+    return data, counts, added, dropped, stats
+
+
+def _measure_all(layout: _Layout, used: list[int], luma, aligner: LocalAligner, tick):
+    """Every frame's patch measurements against the reference, frames moved onto the canvas by their whole-frame offsets."""
+    results: list = [None] * len(used)
+    flags = cv2.INTER_CUBIC
+
+    def measure(k: int):
+        i = used[k]
+        moved = cv2.warpAffine(np.ascontiguousarray(luma(i), dtype=np.float32),
+                               np.float32([[1, 0, layout.offsets[i][0] - layout.ox], [0, 1, layout.offsets[i][1] - layout.oy]]),
+                               (layout.width, layout.height), flags=flags, borderMode=cv2.BORDER_REFLECT)
+        return aligner.measure(moved)
+
+    tick(0, len(used))
+    with ThreadPoolExecutor(layout.workers) as pool:
+        futures = [pool.submit(measure, k) for k in range(len(used))]
+        try:
+            for k, future in enumerate(futures):
+                results[k] = future.result()
+                tick(k + 1, len(used))
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    return results
 
 
 def _find_discs(luma, count: int, workers: int, report) -> list[Disc | None]:

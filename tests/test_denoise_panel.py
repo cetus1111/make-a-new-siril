@@ -186,7 +186,7 @@ def test_the_model_chosen_by_hand_is_remembered_and_is_not_the_background_model(
 def test_noise_reduction_sits_between_the_background_and_the_colour_balance(qapp):
     window = ViewerWindow()
     names = [a.text() for a in window.menuBar().actions()]
-    assert names[-3:] == ["배경 추출", "노이즈 제거", "컬러 보정"]
+    assert names[-4:] == ["배경 추출", "노이즈 제거", "선명화", "컬러 보정"]
     menu = window.menuBar().actions()[names.index("노이즈 제거")].menu()
     assert [a.text() for a in menu.actions() if not a.isSeparator()] == ["선택한 이미지 노이즈 제거", "작업 취소"]
     assert window.denoise_run_action.statusTip() and window.denoise_dock.windowTitle() == "노이즈 제거"

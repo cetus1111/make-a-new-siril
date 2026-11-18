@@ -47,6 +47,7 @@ class WorkTab:
     denoise: object = None  # the tab's own noise-reduction panel
     colour: object = None  # the tab's own colour-balance panel
     solar: object = None  # the tab's own solar-stacking panel
+    sharpen: object = None  # the tab's own sharpening panel
     view: dict | None = None  # how the tab shows its image: stretch, linked channels, zoom ... (None: the defaults)
 
 
