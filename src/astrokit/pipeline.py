@@ -8,6 +8,7 @@ Every task takes `progress(stage, done, total, message)` and `should_cancel()`; 
 - `task_master`, `task_calibrate`, `task_register`, `task_stack`: the same work as separate steps that
   write their results to disk, so any step can be repeated or started from existing files.
 - `task_background`: sky-gradient removal on a finished image (see `astrokit.background`).
+- `task_solar`: align and stack the frames of a solar video (see `astrokit.solar`).
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ from astrokit.background import BackgroundGrid, BackgroundSettings, compute_grid
 from astrokit.calibration import calibrate_files, combine_frames, make_master_flat
 from astrokit.colour import ColourSettings, balance_colour
 from astrokit.denoise import DenoiseSettings, denoise_image
-from astrokit.io import read_fits, write_fits
+from astrokit.io import count_frames, read_fits, write_fits
+from astrokit.solar import SolarSettings, stack_solar
 from astrokit.stacking import register_files, stack_aligned, stack_lights
 
 STAGES = ("bias", "dark", "flat", "analyze", "stack", "save")
@@ -195,7 +197,7 @@ def run_pipeline(
     seconds["total"] = time.perf_counter() - started
     report("save", 1, 1, "저장 완료")
     return PipelineResult(
-        output=output, masters=masters, frames_used=len(result.used), frames_total=len(inputs.lights),
+        output=output, masters=masters, frames_used=len(result.used), frames_total=len(result.used) + len(result.failed),
         failed=[(path.name, reason) for path, reason in result.failed], rejected=rejected,
         method=result.method, reference=result.reference, seconds=seconds, shape=tuple(result.data.shape),
     )
@@ -226,7 +228,7 @@ def task_master(
     output.parent.mkdir(parents=True, exist_ok=True)
     report(kind, 1, 1, "저장 중")
     write_fits(output, master.data, master.header)
-    lines = [f"✔ {KIND_LABELS[kind]}: {len(master.used)}/{len(frames)}장 합성 ({METHOD_LABELS.get(master.method, master.method)})",
+    lines = [f"✔ {KIND_LABELS[kind]}: {len(master.used)}/{count_frames(frames)}장 합성 ({METHOD_LABELS.get(master.method, master.method)})",
              f"  저장: {output}"]
     if master.rejected:
         lines.insert(1, f"  밝기 이상으로 제외: {', '.join(p.name for p in master.rejected)}")
@@ -277,7 +279,7 @@ def task_register(
     should_cancel: Callable[[], bool] | None = None,
 ) -> StepResult:
     """Align every frame to a reference by its stars and write the results into `<output_dir>/registered`."""
-    if len(frames) < 2:
+    if count_frames(frames) < 2:  # a SER file counts as all its frames
         raise ValueError("정렬하려면 프레임이 2장 이상 필요합니다")
     report = _reporter(progress, should_cancel)
     labels = {"analyze": "별 검출·정렬 계산", "register": "정렬된 프레임 저장"}
@@ -288,7 +290,7 @@ def task_register(
         workers=settings.workers, bayer=settings.bayer,
         progress=lambda stage, done, total: report(stage, done, total, labels[stage]),
     )
-    lines = [f"✔ 정렬: {len(result.outputs)}/{len(frames)}장 저장 (기준 프레임 #{result.reference + 1})", f"  저장: {folder}"]
+    lines = [f"✔ 정렬: {len(result.outputs)}/{len(result.outputs) + len(result.failed)}장 저장 (기준 프레임 #{result.reference + 1})", f"  저장: {folder}"]
     lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
     return StepResult("register", result.outputs, result.reference_output, lines,
                       [(p.name, r) for p, r in result.failed], time.perf_counter() - began)
@@ -317,7 +319,7 @@ def task_stack(
     )
     report("save", 0, 1, "저장 중")
     write_fits(output, result.data, result.header)
-    lines = [f"✔ 합성: {len(result.used)}/{len(frames)}장 ({METHOD_LABELS.get(result.method, result.method)})",
+    lines = [f"✔ 합성: {len(result.used)}/{len(result.used) + len(result.failed)}장 ({METHOD_LABELS.get(result.method, result.method)})",
              f"  크기 {result.data.shape[-1]}×{result.data.shape[-2]}" + (" (컬러 RGB)" if result.data.ndim == 3 else ""), f"  저장: {output}"]
     lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed]
     return StepResult("stack", [output], output, lines, [(p.name, r) for p, r in result.failed],
@@ -485,6 +487,43 @@ def task_colour(
     return StepResult("colour", [output], output, lines, seconds=time.perf_counter() - began)
 
 
+def task_solar(
+    frames: list[Path],
+    settings: SolarSettings,
+    output: str | Path,
+    *,
+    progress: Progress | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StepResult:
+    """Align the frames of a solar video (or FITS frames) by the Sun and average them into one image."""
+    report = _reporter(progress, should_cancel)
+    labels = {"align": "프레임 정렬", "stack": "합성"}
+    began = time.perf_counter()
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result = stack_solar(frames, settings, progress=lambda stage, done, total: report(stage, done, total, labels[stage]))
+    report("save", 0, 1, "저장 중")
+    write_fits(output, result.data, result.header)
+    total = len(result.used) + len(result.failed)
+    mode = {"disc": "전체 원반 (원반 중심 맞춤)", "surface": "부분 원반·확대 (표면 무늬 맞춤)"}[result.mode]
+    lines = [f"✔ 태양 합성: {len(result.used)}/{total}장, {mode}" + (" — 자동 판별" if settings.mode == "auto" else ""),
+             f"  크기 {result.data.shape[-1]}×{result.data.shape[-2]}" + (" (컬러 RGB)" if result.data.ndim == 3 else "")]
+    shifts = np.array(result.shifts)
+    if len(shifts):
+        spread = np.sqrt(((shifts - np.median(shifts, axis=0)) ** 2).mean(axis=0))
+        lines.append(f"  프레임마다 움직인 정도: 가로 {shifts[:, 0].min():.1f}~{shifts[:, 0].max():.1f}, 세로 {shifts[:, 1].min():.1f}~{shifts[:, 1].max():.1f}픽셀 "
+                     f"(표준편차 {spread[0]:.2f}, {spread[1]:.2f})")
+    if result.discs:
+        lines.append(f"  원반 반지름 {np.mean([d.radius for d in result.discs]):.1f}픽셀, 가장자리 점의 편차 {np.mean([d.spread for d in result.discs]):.2f}픽셀")
+    if result.mode == "surface" and result.keyframes > 1:
+        lines.append(f"  화면이 많이 움직여 기준 프레임을 {result.keyframes}번 바꿔 가며 맞췄습니다")
+    lines.append(f"  저장: {output}")
+    lines += [f"  제외: {path.name} — {reason}" for path, reason in result.failed[:30]]
+    if len(result.failed) > 30:
+        lines.append(f"  … 외 {len(result.failed) - 30}장 제외")
+    return StepResult("solar", [output], output, lines, [(p.name, r) for p, r in result.failed], time.perf_counter() - began)
+
+
 TASKS = {
     "pipeline": run_pipeline,
     "master": task_master,
@@ -495,4 +534,5 @@ TASKS = {
     "background_grid": task_background_grid,
     "colour": task_colour,
     "denoise": task_denoise,
+    "solar": task_solar,
 }

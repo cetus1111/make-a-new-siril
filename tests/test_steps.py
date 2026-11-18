@@ -327,7 +327,7 @@ def test_a_master_file_must_be_a_2d_image(data, tmp_path):
 
 
 def test_task_registry_covers_every_step():
-    assert set(TASKS) == {"pipeline", "master", "calibrate", "register", "stack", "background", "background_grid", "colour", "denoise"}
+    assert set(TASKS) == {"pipeline", "master", "calibrate", "register", "stack", "background", "background_grid", "colour", "denoise", "solar"}
     assert TASKS["stack"] is task_stack and TASKS["pipeline"] is run_pipeline
 
 

@@ -38,7 +38,7 @@ from astrokit.calibration import (
     _strip_scaling,
 )
 from astrokit.debayer import bayer_pattern, debayer, shift_pattern
-from astrokit.io import write_fits
+from astrokit.io import expand_frames, frame_name, write_fits
 from astrokit.registration import (
     INTERPOLATIONS,
     MODELS,
@@ -151,7 +151,7 @@ class _Frames:
 
 def _open_frames(paths: Sequence[str | Path], who: str, workers: int | None, bayer: str | None = None) -> _Frames:
     """Open the frames. `bayer` is None (monochrome), "auto" (from each header's BAYERPAT) or a pattern name."""
-    paths = [Path(p) for p in paths]
+    paths = expand_frames(paths)  # a SER file stands for all its frames
     if not paths:
         raise ValueError("no frames given")
     workers = max(1, min(len(paths), os.cpu_count() or 4) if workers is None else workers)
@@ -492,7 +492,7 @@ def register_files(
             header[scale_key] = (float(analysis[i][2][c]), "background noise measured before warping")
         colour = f" debayer={frames.pattern}" if frames.pattern else ""
         header["HISTORY"] = f"astrokit registered to {reference_name} model={model} interpolation={interpolation}{colour}"
-        target = out_dir / f"{prefix}{paths[i].stem}.fits"
+        target = out_dir / f"{prefix}{frame_name(paths[i])}.fits"
         write_fits(target, aligned if channels > 1 else aligned[0], header)
         return target
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from astropy.io import fits
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from astrokit import settings as app_settings
+from astrokit.io import count_frames, expand_frames, frame_count, frame_name, is_ser, read_header
 from astrokit.gui.wheel import block_wheel
 from astrokit.jobs import PipelineJob, TaskJob, prepare_worker, shutdown_workers
 from astrokit.pipeline import (
@@ -51,6 +51,7 @@ from astrokit.pipeline import (
 
 FITS_SUFFIXES = {".fits", ".fit", ".fts", ".fz"}
 FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
+FRAME_FILTER = "FITS·SER 프레임 (*.fits *.fit *.fts *.fz *.ser);;FITS 이미지 (*.fits *.fit *.fts *.fz);;SER 동영상 (*.ser);;모든 파일 (*)"
 KIND_TITLES = {"light": "라이트", "dark": "다크", "flat": "플랫", "bias": "바이어스"}
 LIST_TITLES = {**KIND_TITLES, "sequence": "작업 프레임"}
 METHODS = [("시그마 클리핑", "sigma"), ("윈저라이즈드 시그마", "winsorized"), ("평균", "mean"), ("중앙값", "median")]
@@ -72,15 +73,30 @@ def is_fits(path: Path) -> bool:
     return path.suffix.lower() in FITS_SUFFIXES
 
 
+def is_frame_file(path: Path) -> bool:
+    """A FITS image or a SER video (whose frames are used one by one)."""
+    return is_fits(path) or path.suffix.lower() == ".ser"
+
+
 def expand(paths) -> list[Path]:
-    """Files as given; folders are replaced by the FITS files directly inside them, sorted by name."""
+    """Files as given; folders are replaced by the FITS and SER files directly inside them, sorted by name."""
     found: list[Path] = []
     for entry in map(Path, paths):
         if entry.is_dir():
-            found += sorted((p for p in entry.iterdir() if p.is_file() and is_fits(p)), key=lambda p: p.name.lower())
-        elif is_fits(entry):
+            found += sorted((p for p in entry.iterdir() if p.is_file() and is_frame_file(p)), key=lambda p: p.name.lower())
+        elif is_frame_file(entry):
             found.append(entry)
     return found
+
+
+def frame_label(path: Path) -> str:
+    """The name shown in a frame list; a SER video also says how many frames it holds."""
+    if is_ser(path):
+        try:
+            return f"{path.name}  ({frame_count(path):,}프레임)"
+        except (OSError, ValueError):
+            return f"{path.name}  (읽을 수 없음)"
+    return path.name
 
 
 def classify(path: Path) -> str | None:
@@ -122,10 +138,10 @@ class _DropList(QListWidget):
 class FileList(QGroupBox):
     changed = Signal()
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, title: str | None = None):
         super().__init__()
         self.kind = kind
-        self._title = LIST_TITLES[kind]
+        self._title = title or LIST_TITLES[kind]
         self._last_folder = ""  # the folder of the last files chosen here: the next dialog opens in it
         self.list = _DropList()
         self.list.filesDropped.connect(self.add_paths)
@@ -153,7 +169,7 @@ class FileList(QGroupBox):
         added = 0
         for path in expand(paths):
             if path not in known:
-                self.list.addItem(path.name)
+                self.list.addItem(frame_label(path))
                 item = self.list.item(self.list.count() - 1)
                 item.setData(Qt.ItemDataRole.UserRole, str(path))
                 item.setToolTip(str(path))
@@ -181,11 +197,22 @@ class FileList(QGroupBox):
         self._refresh_title()
         self.changed.emit()
 
+    def frame_total(self) -> int:
+        """How many single frames the list stands for (a SER video counts all its frames)."""
+        try:
+            return count_frames(self.paths())
+        except (OSError, ValueError):
+            return self.list.count()
+
     def _refresh_title(self) -> None:
-        self.setTitle(f"{self._title} ({self.list.count()})")
+        count = self.list.count()
+        if any(is_ser(p) for p in self.paths()):
+            self.setTitle(f"{self._title} ({count}개 · {self.frame_total():,}프레임)")
+        else:
+            self.setTitle(f"{self._title} ({count})")
 
     def _choose_files(self) -> None:
-        names, _ = QFileDialog.getOpenFileNames(self, f"{self._title} 프레임 선택", app_settings.start_folder(self._last_folder), FITS_FILTER)
+        names, _ = QFileDialog.getOpenFileNames(self, f"{self._title} 프레임 선택", app_settings.start_folder(self._last_folder), FRAME_FILTER)
         if names:
             self._last_folder = str(Path(names[0]).parent)
         self.add_paths(names)
@@ -491,7 +518,7 @@ class PipelinePanel(QWidget):
         if self.bayer_box.currentData() != "off":
             return True
         try:
-            bayer = fits.getheader(frame).get("BAYERPAT")
+            bayer = read_header(frame).get("BAYERPAT")
         except Exception:
             bayer = None
         if not bayer:
@@ -529,7 +556,7 @@ class PipelinePanel(QWidget):
         self._launch(
             PipelineJob(inputs, self.settings(), output),
             {s: STAGE_WEIGHTS[s] for s in planned_stages(inputs)},
-            f"시작: 라이트 {len(inputs.lights)}장, 다크 {len(inputs.darks)}, 플랫 {len(inputs.flats)}, 바이어스 {len(inputs.biases)}"
+            f"시작: 라이트 {count_frames(inputs.lights)}장, 다크 {count_frames(inputs.darks)}, 플랫 {count_frames(inputs.flats)}, 바이어스 {count_frames(inputs.biases)}"
             + (f" (파일에서 불러옴: {', '.join(loaded)})" if loaded else ""),
         )
 
@@ -551,7 +578,7 @@ class PipelinePanel(QWidget):
                 return
             bias = self.master_path("bias") if step == "flat" else None
             job = TaskJob("master", (step, frames, settings, folder, bias))
-            header = f"{KIND_LABELS[step]} 만들기: {len(frames)}장" + (f" (바이어스 {bias.name} 제거)" if bias else "")
+            header = f"{KIND_LABELS[step]} 만들기: {count_frames(frames)}장" + (f" (바이어스 {bias.name} 제거)" if bias else "")
         elif step == "calibrate":
             lights = self.lists["light"].paths()
             masters = {k: self.master_path(k) for k in KIND_LABELS}
@@ -562,22 +589,22 @@ class PipelinePanel(QWidget):
                 self._warn("마스터 프레임(바이어스·다크·플랫)을 하나 이상 지정하세요.\n먼저 마스터를 만들거나 설정 · 출력 탭에서 파일을 고르세요.")
                 return
             if not self._confirm_mono(lights[0]) or not self._confirm_overwrite(
-                    [folder / "calibrated" / f"cal_{p.stem}.fits" for p in lights]):
+                    [folder / "calibrated" / f"cal_{frame_name(p)}.fits" for p in expand_frames(lights)]):
                 return
             job = TaskJob("calibrate", (lights, masters, settings, folder))
-            header = f"라이트 보정: {len(lights)}장"
+            header = f"라이트 보정: {count_frames(lights)}장"
         elif step == "register":
             from_sequence = bool(self.lists["sequence"].paths())
             frames = self.lists["sequence"].paths() or self.lists["light"].paths()
-            if len(frames) < 2:
+            if count_frames(frames) < 2:
                 self._warn("정렬하려면 프레임이 2장 이상 필요합니다. 작업 프레임이나 라이트 목록을 채우세요.")
                 return
             if not from_sequence and not self._confirm_mono(frames[0]):
                 return
-            if not self._confirm_overwrite([folder / "registered" / f"r_{p.stem}.fits" for p in frames]):
+            if not self._confirm_overwrite([folder / "registered" / f"r_{frame_name(p)}.fits" for p in expand_frames(frames)]):
                 return
             job = TaskJob("register", (frames, settings, folder))
-            header = f"정렬: {len(frames)}장" + ("" if from_sequence else " (작업 프레임이 비어 있어 라이트를 사용합니다)")
+            header = f"정렬: {count_frames(frames)}장" + ("" if from_sequence else " (작업 프레임이 비어 있어 라이트를 사용합니다)")
         elif step == "stack":
             frames = self.lists["sequence"].paths()
             if not frames:
@@ -587,7 +614,7 @@ class PipelinePanel(QWidget):
             if not self._confirm_overwrite([output]):
                 return
             job = TaskJob("stack", (frames, settings, output))
-            header = f"합성: {len(frames)}장 (정렬된 프레임으로 가정)"
+            header = f"합성: {count_frames(frames)}장 (정렬된 프레임으로 가정)"
         else:
             raise ValueError(f"unknown step {step!r}")
         self._launch(job, dict(STEP_WEIGHTS[step]), "시작: " + header)

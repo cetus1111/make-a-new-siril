@@ -21,7 +21,8 @@ import numpy as np
 from astropy.io import fits
 from numba import njit, prange
 
-from astrokit.io import read_fits, write_fits
+from astrokit.io import expand_frames, frame_name, is_ser, read_fits, split_ref, write_fits
+from astrokit.io.sources import open_reader, ser_header
 
 METHODS = ("mean", "median", "sigma", "winsorized")
 FLAT_FLOOR = 0.05
@@ -47,7 +48,18 @@ class _FrameReader:
     def __init__(self, path: Path):
         self.path = path
         self._array = None
+        self._ser = None
         self.bscale, self.bzero = 1.0, 0.0
+        if is_ser(path):  # a frame of a SER video ('video.ser|12', see astrokit.io.sources)
+            base, self._index = split_ref(path)
+            if self._index is None:
+                raise ValueError(f"{path.name}: a SER file has to be split into its frames first (expand_frames)")
+            self._ser = open_reader(base)
+            if not -len(self._ser) <= self._index < len(self._ser):
+                raise ValueError(f"{path.name}: the SER file has only {len(self._ser)} frames")
+            self.header = ser_header(self._ser, self._index)
+            self.shape = tuple(self._ser.frame_shape)
+            return
         with fits.open(path, memmap=False, do_not_scale_image_data=True) as hdul:
             for hdu in hdul:
                 if isinstance(hdu, fits.CompImageHDU):
@@ -73,7 +85,9 @@ class _FrameReader:
     def rows_into(self, y0: int, y1: int, out: np.ndarray) -> None:
         """Write rows y0..y1 of every plane into `out`, a float32 array shaped (planes * (y1 - y0), W)."""
         w = self.shape[-1]
-        if self._array is not None:
+        if self._ser is not None:
+            out[...] = self._ser.read_rows(self._index, y0, y1).reshape(-1, w)
+        elif self._array is not None:
             out[...] = self._array[..., y0:y1, :].reshape(-1, w)
         else:
             lead = int(np.prod(self.shape[:-2], dtype=np.int64))
@@ -90,6 +104,8 @@ class _FrameReader:
     def level(self) -> float:
         """Mean of every 8th row (cheap estimate of the frame's brightness)."""
         h, w = self.shape[-2:]
+        if self._ser is not None:
+            return float(np.mean(self._ser.read_rows(self._index, 0, h)[..., ::8, :], dtype=np.float64))
         if self._array is not None:
             mean = float(np.mean(self._array[..., ::8, :], dtype=np.float64))
         else:
@@ -360,7 +376,7 @@ def combine_frames(
         raise ValueError(f"method must be one of {METHODS}")
     if sigma_low < 1 or sigma_high < 1:
         raise ValueError("sigma_low and sigma_high must be >= 1")
-    paths = [Path(p) for p in paths]
+    paths = expand_frames(paths)  # a SER file stands for all its frames
     if not paths:
         raise ValueError("no frames given")
 
@@ -504,12 +520,13 @@ def calibrate_files(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
-    for i, p in enumerate(map(Path, paths)):
+    paths = expand_frames(paths)
+    for i, p in enumerate(paths):
         img = read_fits(p)
         header = img.header.copy()
         _strip_scaling(header)
         header["HISTORY"] = "astrokit calibrated: (light - dark) / flat"
-        dest = out_dir / f"{prefix}{p.stem}.fits"
+        dest = out_dir / f"{prefix}{frame_name(p)}.fits"
         write_fits(dest, calibrate_frame(img.data, dark=dark, bias=bias, flat=flat), header)
         written.append(dest)
         if progress:

@@ -161,7 +161,7 @@ def test_the_panels_and_menus_follow_the_order_of_the_work(qapp):
     titles = [a.text() for a in window.menuBar().actions()]
     assert titles[-3:] == ["배경 추출", "노이즈 제거", "컬러 보정"]
     docks = [window.pipeline_dock.windowTitle()] + [d.windowTitle() for d in window.tabifiedDockWidgets(window.pipeline_dock)]
-    assert sorted(docks) == sorted(["보정·정렬·합성", "배경 추출", "노이즈 제거", "컬러 보정"])
+    assert sorted(docks) == sorted(["보정·정렬·합성", "태양 합성", "배경 추출", "노이즈 제거", "컬러 보정"])
     assert window.colour_dock.widget().widget() is window.colour_stack and window.colour_stack.currentWidget() is window.colour_panel
     menu = window.menuBar().actions()[titles.index("컬러 보정")].menu()
     assert [a.text() for a in menu.actions() if not a.isSeparator()] == ["선택한 이미지 컬러 보정", "작업 취소"]

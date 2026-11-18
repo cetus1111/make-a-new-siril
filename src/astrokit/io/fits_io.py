@@ -31,7 +31,12 @@ def read_fits(path: str | Path, hdu: int | None = None) -> FitsImage:
     """Read an image HDU (the first one with 2D+ data unless `hdu` is given) fully into memory.
 
     memmap is off because astropy cannot memory-map BZERO-scaled data, which is every uint16 FITS.
+    A SER file gives its middle frame, a frame reference ('video.ser|12', see `astrokit.io.sources`) that frame.
     """
+    from astrokit.io.sources import is_ser, read_ser_image
+
+    if hdu is None and is_ser(path):
+        return read_ser_image(path)
     with fits.open(path, memmap=False) as hdul:
         if hdu is None:
             for i, candidate in enumerate(hdul):

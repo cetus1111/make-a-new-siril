@@ -38,6 +38,7 @@ from astrokit import settings as app_settings
 from astrokit.gui import display
 from astrokit.gui.canvas import ImageCanvas
 from astrokit.gui.colour_panel import ColourPanel
+from astrokit.gui.solar_panel import SolarPanel
 from astrokit.gui.denoise_panel import DenoisePanel
 from astrokit.gui.export_dialog import ExportDialog
 from astrokit.gui.background_panel import BackgroundPanel
@@ -45,9 +46,10 @@ from astrokit.gui.library_panel import LibraryPanel
 from astrokit.gui.pipeline_panel import PipelinePanel
 from astrokit.gui.work_tabs import WorkTab, WorkTabBar, blank_name, suggest_tab_name, unique_name
 from astrokit.gui.wheel import block_wheel
-from astrokit.io import read_fits
+from astrokit.io import frame_count, frame_name, frame_ref, is_ser, read_fits
+from astrokit.io.sources import close_readers
 
-FITS_FILTER = "FITS 이미지 (*.fits *.fit *.fts *.fz);;모든 파일 (*)"
+FITS_FILTER = "FITS·SER (*.fits *.fit *.fts *.fz *.ser);;FITS 이미지 (*.fits *.fit *.fts *.fz);;SER 동영상 (*.ser);;모든 파일 (*)"
 MODE_LABELS = {"auto": "자동 (STF)", "linear": "선형", "asinh": "asinh"}
 _CHANNEL_COLORS = [(220, 220, 220)]
 _RGB_COLORS = [(230, 80, 80), (80, 200, 80), (90, 130, 240)]
@@ -200,6 +202,7 @@ class ViewerWindow(QMainWindow):
         self._target = display.TARGET_BACKGROUND
         self._linked = True
         self._flip = True
+        self._ser_frame: int | None = None  # the frame of the open SER video that is on screen
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -306,6 +309,17 @@ class ViewerWindow(QMainWindow):
         bar.addSeparator()
         bar.addAction(self.fit_action)
         bar.addAction(self.actual_action)
+        # a SER video is shown one frame at a time: this slider is only there while one is open
+        self.frame_slider = QSlider(Qt.Orientation.Horizontal)
+        self.frame_slider.setFixedWidth(170)
+        self.frame_slider.setToolTip("SER 동영상의 프레임을 넘겨 봅니다")
+        self.frame_slider.valueChanged.connect(self._on_frame)
+        self.frame_label = QLabel()
+        self.frame_label.setMinimumWidth(110)
+        self._frame_widgets = [bar.addSeparator(), bar.addWidget(QLabel(" 프레임 ")), bar.addWidget(self.frame_slider),
+                               bar.addWidget(self.frame_label)]
+        for item in self._frame_widgets:
+            item.setVisible(False)
 
     def _build_docks(self) -> None:
         self.histogram = HistogramPanel()
@@ -328,6 +342,7 @@ class ViewerWindow(QMainWindow):
         self.view_menu.addAction(self.pipeline_dock.toggleViewAction())
         self.resizeDocks([self.pipeline_dock], [390], Qt.Orientation.Horizontal)
         self._build_calibration_menu()
+        self._build_solar_menu()
         self._build_background_menu()
 
     def _build_calibration_menu(self) -> None:
@@ -365,6 +380,36 @@ class ViewerWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.cancel_action)
 
+    def _build_solar_menu(self) -> None:
+        """Solar videos are aligned by the Sun and averaged: a panel and a menu of their own right after the stars' work."""
+        self.solar_stack = QStackedWidget()  # every work tab has its own solar frames and settings
+        self.solar_dock = QDockWidget("태양 합성", self)
+        self.solar_dock.setWidget(_scrolling(self.solar_stack))
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.solar_dock)
+        self.tabifyDockWidget(self.pipeline_dock, self.solar_dock)
+        self.pipeline_dock.raise_()
+        self.view_menu.addAction(self.solar_dock.toggleViewAction())
+        self.solar_menu = self.menuBar().addMenu("태양 합성")
+        self.solar_run_action = QAction("태양 프레임 합성", self)
+        self.solar_run_action.setStatusTip("SER 동영상(또는 FITS)의 프레임을 태양을 기준으로 정렬하고 평균 내어 저장합니다 (전체 원반 또는 부분 원반)")
+        self.solar_run_action.triggered.connect(self._run_solar)
+        self.solar_cancel_action = QAction("작업 취소", self)
+        self.solar_cancel_action.setEnabled(False)
+        self.solar_cancel_action.triggered.connect(self._cancel_solar)
+        self.solar_menu.addAction(self.solar_run_action)
+        self.solar_menu.addSeparator()
+        self.solar_menu.addAction(self.solar_cancel_action)
+
+    def _run_solar(self) -> None:
+        self.solar_dock.show()
+        self.solar_dock.raise_()
+        self.solar_panel.run()
+
+    def _cancel_solar(self) -> None:
+        for tab in self._tabs:
+            if tab.solar.running:
+                tab.solar.cancel()
+
     def _build_background_menu(self) -> None:
         """The 배경 추출 menu works on the image library: results pile up there and any of them can be cleaned."""
         # the image library is its own panel, on the right beside the FITS header; the settings stay on the left
@@ -380,7 +425,7 @@ class ViewerWindow(QMainWindow):
         self.background_dock = QDockWidget("배경 추출", self)
         self.background_dock.setWidget(_scrolling(self.background_stack))
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.background_dock)
-        self.tabifyDockWidget(self.pipeline_dock, self.background_dock)
+        self.tabifyDockWidget(self.solar_dock, self.background_dock)
         self.pipeline_dock.raise_()
         self.view_menu.addAction(self.background_dock.toggleViewAction())
 
@@ -562,6 +607,10 @@ class ViewerWindow(QMainWindow):
     def colour_panel(self) -> ColourPanel:
         return self._tabs[self.work_bar.current()].colour
 
+    @property
+    def solar_panel(self) -> SolarPanel:
+        return self._tabs[self.work_bar.current()].solar
+
     def _connect_work_bar(self) -> None:
         self.work_bar.currentChanged.connect(self._on_tab_changed)
         self.work_bar.newRequested.connect(lambda: self.new_tab())
@@ -583,6 +632,7 @@ class ViewerWindow(QMainWindow):
         background = BackgroundPanel(library)
         denoise = DenoisePanel(library)
         colour = ColourPanel(library)
+        solar = SolarPanel()
         if saved:
             tab = WorkTab(panel, str(saved.get("name") or blank_name(self.tab_names())),
                           auto_named=bool(saved.get("auto_named", True)), named_from_data=bool(saved.get("named_from_data")))
@@ -592,7 +642,7 @@ class ViewerWindow(QMainWindow):
         else:
             tab = WorkTab(panel, unique_name(name, self.tab_names()) if name else blank_name(self.tab_names()),
                           auto_named=name is None, named_from_data=name is not None)
-        tab.library, tab.background, tab.denoise, tab.colour = library, background, denoise, colour
+        tab.library, tab.background, tab.denoise, tab.colour, tab.solar = library, background, denoise, colour, solar
         panel.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         background.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         panel.imageSaved.connect(library.add_image)  # a finished stack goes into this tab's library
@@ -605,6 +655,10 @@ class ViewerWindow(QMainWindow):
         denoise.runningChanged.connect(self._on_job_running)
         colour.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
         colour.runningChanged.connect(self._on_job_running)
+        solar.resultReady.connect(lambda path, t=tab: self._on_tab_result(t, path))
+        solar.imageSaved.connect(library.add_image)  # the stack goes into this tab's library
+        solar.runningChanged.connect(self._on_job_running)
+        solar.files.changed.connect(lambda t=tab: self._on_tab_data_changed(t))
         background.gridChanged.connect(lambda t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
         background.editModeChanged.connect(lambda _on, t=tab: self._refresh_grid_overlay() if t is self._shown_tab else None)
         library.libraryChanged.connect(self._save_session)
@@ -616,11 +670,13 @@ class ViewerWindow(QMainWindow):
         self.background_stack.addWidget(background)
         self.denoise_stack.addWidget(denoise)
         self.colour_stack.addWidget(colour)
+        self.solar_stack.addWidget(solar)
         if saved:
             was, self._restoring = self._restoring, True
             try:
                 library.set_images(saved.get("library") or [])
                 panel.restore_state(saved.get("pipeline") or {})
+                solar.restore_state(saved.get("solar") or {})
             finally:
                 self._restoring = was
         index = self.work_bar.add_tab(tab.name)
@@ -737,6 +793,7 @@ class ViewerWindow(QMainWindow):
         self.background_stack.setCurrentWidget(tab.background)
         self.denoise_stack.setCurrentWidget(tab.denoise)
         self.colour_stack.setCurrentWidget(tab.colour)
+        self.solar_stack.setCurrentWidget(tab.solar)
         if tab.image is not None and tab.image.is_file():
             self.open_path(tab.image)
         else:
@@ -764,8 +821,8 @@ class ViewerWindow(QMainWindow):
         """The first frames added to a tab name it after their folder (unless the user named it already)."""
         if not tab.auto_named or tab.named_from_data:
             return
-        for kind in ("light", "dark", "flat", "bias"):
-            name = suggest_tab_name(tab.panel.lists[kind].paths())
+        for paths in (*(tab.panel.lists[kind].paths() for kind in ("light", "dark", "flat", "bias")), tab.solar.files.paths()):
+            name = suggest_tab_name(paths)
             if name:
                 tab.named_from_data = True
                 self._set_tab_name(tab, name)
@@ -796,10 +853,11 @@ class ViewerWindow(QMainWindow):
         if len(self._tabs) <= 1 or not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
-        if tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running:
+        if tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running or tab.solar.running:
             QMessageBox.warning(self, "탭을 닫을 수 없음", f"'{tab.name}' 탭에서 작업이 진행 중입니다. 먼저 취소하세요.")
             return
-        has_data = any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists) or tab.library.list.count()
+        has_data = (any(tab.panel.lists[kind].list.count() for kind in tab.panel.lists) or tab.library.list.count()
+                    or tab.solar.files.list.count())
         if has_data and QMessageBox.question(
             self, "탭 닫기", f"'{tab.name}' 탭을 닫으면 이 탭의 프레임 목록, 라이브러리와 설정이 사라집니다 (파일은 지워지지 않습니다). 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
@@ -810,7 +868,7 @@ class ViewerWindow(QMainWindow):
             self._shown_tab = None  # the tab bar picks a neighbour; _on_tab_changed then shows it
         for stack, widget in ((self.pipeline_stack, tab.panel), (self.library_stack, tab.library),
                               (self.background_stack, tab.background), (self.denoise_stack, tab.denoise),
-                              (self.colour_stack, tab.colour)):
+                              (self.colour_stack, tab.colour), (self.solar_stack, tab.solar)):
             stack.removeWidget(widget)
             widget.deleteLater()
         self.work_bar.remove_tab(index)
@@ -828,7 +886,7 @@ class ViewerWindow(QMainWindow):
             "tabs": [
                 {"name": t.name, "auto_named": t.auto_named, "named_from_data": t.named_from_data,
                  "image": str(t.image) if t.image else "", "library": [str(p) for p in t.library.images()],
-                 "pipeline": t.panel.state(), "view": t.view}
+                 "pipeline": t.panel.state(), "solar": t.solar.state(), "view": t.view}
                 for t in self._tabs
             ],
         }
@@ -876,17 +934,20 @@ class ViewerWindow(QMainWindow):
         backgrounds = [tab.background for tab in self._tabs]
         denoisers = [tab.denoise for tab in self._tabs]
         colours = [tab.colour for tab in self._tabs]
-        every = [*panels, *backgrounds, *denoisers, *colours]
+        solars = [tab.solar for tab in self._tabs]
+        every = [*panels, *backgrounds, *denoisers, *colours, *solars]
         pipeline, background = any(p.running for p in panels), any(b.running for b in backgrounds)
         denoising, colouring = any(d.running for d in denoisers), any(c.running for c in colours)
-        busy = pipeline or background or denoising or colouring
+        stacking = any(x.running for x in solars)
+        busy = pipeline or background or denoising or colouring or stacking
         for action in (*self.step_actions.values(), self.all_action, self.bg_run_action, self.bg_grid_action,
-                       self.bg_apply_action, self.denoise_run_action, self.colour_run_action):
+                       self.bg_apply_action, self.denoise_run_action, self.colour_run_action, self.solar_run_action):
             action.setEnabled(not busy)
         self.cancel_action.setEnabled(pipeline)
         self.bg_cancel_action.setEnabled(background)
         self.denoise_cancel_action.setEnabled(denoising)
         self.colour_cancel_action.setEnabled(colouring)
+        self.solar_cancel_action.setEnabled(stacking)
         for panel in every:
             panel.set_blocked(any(other.running for other in every if other is not panel))
         self._save_session()
@@ -950,7 +1011,7 @@ class ViewerWindow(QMainWindow):
         self.workspace_clear_action.setEnabled(folder is not None)
 
     def choose_file(self) -> None:
-        name, _ = QFileDialog.getOpenFileName(self, "FITS 열기", app_settings.start_folder(self._path), FITS_FILTER)
+        name, _ = QFileDialog.getOpenFileName(self, "FITS·SER 열기", app_settings.start_folder(self._path), FITS_FILTER)
         if name:
             self.open_path(name)
 
@@ -974,9 +1035,10 @@ class ViewerWindow(QMainWindow):
         self.flip_box.blockSignals(False)
         self.header_panel.set_header(self._header)
         self.histogram.set_data(*display.histogram(stats))
-        planes = display.planes_of(self._image)
-        kind = "RGB" if planes.shape[0] == 3 else "모노"
-        self._info.setText(f"{path.name}    {planes.shape[2]} × {planes.shape[1]}    {self._image.dtype}    {kind}")
+        self._setup_frames(path)
+        if not is_ser(path):
+            close_readers()  # a SER file that is not shown any more is free again (it can be moved or deleted)
+        self._show_info(path)
         self.setWindowTitle(f"{path.name} — Astrokit 뷰어")
         if self._shown_tab is not None:
             self._shown_tab.image = path  # each tab remembers its own image
@@ -986,13 +1048,58 @@ class ViewerWindow(QMainWindow):
         self.canvas.setFocus()
         return True
 
+    def _show_info(self, path: Path) -> None:
+        planes = display.planes_of(self._image)
+        kind = "RGB" if planes.shape[0] == 3 else "모노"
+        frame = f"    프레임 {self._ser_frame + 1}/{self.frame_slider.maximum() + 1}" if self._ser_frame is not None else ""
+        self._info.setText(f"{path.name}{frame}    {planes.shape[2]} × {planes.shape[1]}    {self._image.dtype}    {kind}")
+
+    def _setup_frames(self, path: Path) -> None:
+        """Show the frame slider for a SER video (it opens on its middle frame), hide it for anything else."""
+        self._ser_frame = None
+        count = 0
+        if is_ser(path):
+            try:
+                count = frame_count(path)
+            except (OSError, ValueError):
+                count = 0
+        self.frame_slider.blockSignals(True)
+        if count:
+            self.frame_slider.setRange(0, count - 1)
+            self._ser_frame = count // 2
+            self.frame_slider.setValue(self._ser_frame)
+            self.frame_label.setText(f" {self._ser_frame + 1} / {count}")
+        self.frame_slider.blockSignals(False)
+        for item in self._frame_widgets:
+            item.setVisible(bool(count))
+
+    def _on_frame(self, index: int) -> None:
+        """Another frame of the open SER video: the stretch the user chose stays, the picture and its statistics change."""
+        if self._path is None or self._ser_frame is None:
+            return
+        try:
+            frame = read_fits(frame_ref(self._path, index))
+            stats = display.image_stats(frame.data)
+        except Exception as error:  # a damaged frame must not close the viewer
+            self._info.setText(f"프레임 {index + 1}을(를) 읽을 수 없습니다: {error}")
+            return
+        self._image, self._header, self._stats, self._ser_frame = frame.data, frame.header, stats, index
+        self.frame_label.setText(f" {index + 1} / {self.frame_slider.maximum() + 1}")
+        self.header_panel.set_header(self._header)
+        self.histogram.set_data(*display.histogram(stats))
+        self._show_info(self._path)
+        self._render()
+
     def export_current(self) -> bool:
         """Save the image on screen in another format (a dialog asks which, and where)."""
         if self._image is None:
             self._info.setText("저장할 이미지가 없습니다. 먼저 이미지를 여세요")
             return False
         folder = str(self._path.parent) if self._path else app_settings.start_folder()
-        dialog = ExportDialog(self, self._image, self._path.stem if self._path else "image", folder, flip=self._flip)
+        name = "image"
+        if self._path is not None:
+            name = frame_name(frame_ref(self._path, self._ser_frame)) if self._ser_frame is not None else self._path.stem
+        dialog = ExportDialog(self, self._image, name, folder, flip=self._flip)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
         settings, target = dialog.settings(), dialog.path()
@@ -1016,6 +1123,9 @@ class ViewerWindow(QMainWindow):
     def clear_image(self) -> None:
         """Show nothing (a tab without an image)."""
         self._image = self._header = self._stats = self._path = None
+        self._ser_frame = None
+        for item in self._frame_widgets:
+            item.setVisible(False)
         self.canvas.clear()
         self.histogram.clear()
         self.header_panel.set_header(fits.Header())
@@ -1133,7 +1243,8 @@ class ViewerWindow(QMainWindow):
             self.open_path(paths[0])
 
     def closeEvent(self, event) -> None:
-        if any(tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running for tab in self._tabs) and QMessageBox.question(
+        if any(tab.panel.running or tab.background.running or tab.denoise.running or tab.colour.running or tab.solar.running
+               for tab in self._tabs) and QMessageBox.question(
             self, "작업 중", "보정·정렬·합성 또는 배경 추출이 진행 중입니다. 취소하고 닫을까요?",
         ) != QMessageBox.StandardButton.Yes:
             event.ignore()
@@ -1143,5 +1254,6 @@ class ViewerWindow(QMainWindow):
             tab.background.shutdown()
             tab.denoise.shutdown()
             tab.colour.shutdown()
+            tab.solar.shutdown()
             tab.panel.shutdown()
         super().closeEvent(event)

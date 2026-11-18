@@ -213,17 +213,31 @@ class SerReader:
                 frame = frame[::-1]
         return np.array(frame, dtype=np.dtype(f"={self._dtype.kind}{self._dtype.itemsize}"), order="C")
 
+    def read_rows(self, index: int, y0: int, y1: int) -> np.ndarray:
+        """Rows y0..y1 of one frame as (rows, W) or, for colour, (3, rows, W) in RGB order (only those rows are touched)."""
+        if not -self._count <= index < self._count:
+            raise IndexError(f"frame {index} out of range (0..{self._count - 1})")
+        part = self._mm[index, y0:y1]
+        if self.header.planes == 3:
+            part = part.transpose(2, 0, 1)
+            if self.header.color_id == SerColor.BGR:
+                part = part[::-1]
+        return np.array(part, dtype=np.dtype(f"={self._dtype.kind}{self._dtype.itemsize}"), order="C")
+
     def iter_frames(self, start: int = 0, stop: int | None = None, step: int = 1) -> Iterator[np.ndarray]:
         for i in range(*slice(start, stop, step).indices(self._count)):
             yield self.read_frame(i)
 
     def timestamps_ticks(self) -> np.ndarray | None:
         """UTC timestamps (100 ns ticks since 0001-01-01), or None if the file has no trailer."""
-        h = self.header
-        trailer = HEADER_SIZE + h.frame_count * h.frame_nbytes
-        if h.frame_count == 0 or self.path.stat().st_size < trailer + h.frame_count * 8:
-            return None
-        return np.fromfile(self.path, dtype="<i8", count=h.frame_count, offset=trailer)
+        if not hasattr(self, "_ticks"):
+            h = self.header
+            trailer = HEADER_SIZE + h.frame_count * h.frame_nbytes
+            if h.frame_count == 0 or self.path.stat().st_size < trailer + h.frame_count * 8:
+                self._ticks = None
+            else:
+                self._ticks = np.fromfile(self.path, dtype="<i8", count=h.frame_count, offset=trailer)
+        return self._ticks
 
     def timestamps(self) -> list[datetime] | None:
         ticks = self.timestamps_ticks()
