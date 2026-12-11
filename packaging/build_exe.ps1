@@ -1,7 +1,7 @@
 # Builds dist\Astrokit\Astrokit.exe and checks it with the built-in selftest.
-# Needs the project's virtual environment with PyInstaller:  pip install pyinstaller
+# Run it from an activated virtual environment that has the project and PyInstaller:  pip install -e . pyinstaller
 param(
-    [string]$Python = "C:\Users\lesaj\.venvs\astrokit\Scripts\python.exe"
+    [string]$Python = "python"  # the python of the active virtual environment
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
